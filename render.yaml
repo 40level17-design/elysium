@@ -1,0 +1,17 @@
+services:
+  - type: web
+    name: elysiumx-auth
+    runtime: docker
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: AUTH_SECRET
+        generateValue: true
+      - key: ADMIN_USER
+        value: admin
+      - key: ADMIN_PASS
+        value: ChangeMeNow123!
+      - key: APP_NAME
+        value: ElysiumX
+      - key: DATABASE_URL
+        sync: false

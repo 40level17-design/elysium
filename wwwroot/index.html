@@ -1,0 +1,601 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#0e0e10" />
+  <title>ElysiumX | Auth — Dashboard</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/styles.css?v=4" />
+</head>
+<body>
+  <div id="toast-container" class="toast-container" aria-live="polite"></div>
+
+  <!-- Admin Sign-In -->
+  <div id="login-view" class="auth-page hidden">
+    <div id="auth-box" class="auth-box">
+      <div class="auth-brand">
+        <svg class="logo-mark" viewBox="0 0 24 24" fill="none">
+          <path d="M4 6.5L12 3l8 3.5v5.8c0 4.6-3.3 8.5-8 9.7-4.7-1.2-8-5.1-8-9.7V6.5z" stroke="currentColor" stroke-width="1.9"/>
+          <path d="M9.5 12.2l1.8 1.8 3.5-3.8" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+        <span>ElysiumX | Auth</span>
+      </div>
+
+      <h1 class="auth-title">Sign In</h1>
+      <p class="auth-sub">Enter your administrator credentials to access the console.</p>
+
+      <form id="admin-login-form" class="stack">
+        <div class="field">
+          <label for="login-user">Username</label>
+          <input id="login-user" type="text" placeholder="admin" autocomplete="username" required />
+        </div>
+        <div class="field">
+          <label for="login-pass">Password</label>
+          <div class="pw-wrap">
+            <input id="login-pass" type="password" placeholder="••••••••" autocomplete="current-password" required />
+            <button type="button" id="toggle-login-pass" class="pw-toggle" aria-label="Toggle password">Show</button>
+          </div>
+        </div>
+        <div id="login-error" class="alert-error hidden"></div>
+        <button type="submit" id="login-submit-btn" class="btn btn-primary btn-full">Sign In</button>
+      </form>
+    </div>
+  </div>
+
+  <!-- App Shell -->
+  <div id="app-view" class="app-frame hidden">
+    <!-- Full-Width Top Navbar -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <div class="brand-lockup">
+          <svg class="logo-mark" viewBox="0 0 24 24" fill="none">
+            <path d="M4 6.5L12 3l8 3.5v5.8c0 4.6-3.3 8.5-8 9.7-4.7-1.2-8-5.1-8-9.7V6.5z" stroke="currentColor" stroke-width="1.9"/>
+            <path d="M9.5 12.2l1.8 1.8 3.5-3.8" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+          <span class="brand-name">ElysiumX | Auth</span>
+          <span id="app-name-crumb" class="mono-tag hide-sm">ElysiumX</span>
+          <span id="app-ver-badge" class="mono-tag hide-sm">v1.0</span>
+          <span id="db-badge" class="mono-tag hide-sm">SQLite</span>
+        </div>
+      </div>
+
+      <div class="topbar-center hide-md">
+        <button class="top-link active" data-tab="overview">Dashboard</button>
+        <button class="top-link" data-tab="users">Users</button>
+        <button class="top-link" data-tab="keys">Licenses</button>
+        <button class="top-link" data-tab="hwids">HWIDs</button>
+        <button class="top-link" data-tab="logs">Logs</button>
+        <button class="top-link" data-tab="settings">Settings</button>
+      </div>
+
+      <div class="topbar-right">
+        <button id="live-poll-btn" class="live-toggle active hide-sm" title="Auto-refresh every 8 seconds">
+          <span class="live-dot"></span>
+          <span>Live</span>
+        </button>
+        <span id="server-status-pill" class="state-pill ok hide-sm">Operational</span>
+        <button id="accent-cycle-btn" class="accent-btn hide-sm" title="Switch accent color" aria-label="Switch accent color">
+          <span class="accent-swatch"></span>
+        </button>
+        <button id="quick-create-user" class="btn btn-primary btn-sm hide-sm">+ User</button>
+        <button id="quick-gen-keys" class="btn btn-outline btn-sm hide-sm">+ Keys</button>
+        <button id="quick-add-hwid" class="btn btn-outline btn-sm hide-sm">+ HWID</button>
+        <button class="top-link mobile-quick-link mobile-only" data-tab="users">Users</button>
+        <button class="top-link mobile-quick-link mobile-only" data-tab="keys">Keys</button>
+        <button class="top-link mobile-quick-link mobile-only" data-tab="hwids">HWIDs</button>
+        <button id="open-drawer-btn" class="hamburger-btn mobile-only" aria-label="Open menu">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>
+        </button>
+      </div>
+    </header>
+
+    <div class="shell-body">
+      <div id="drawer-backdrop" class="drawer-backdrop hidden" aria-hidden="true"></div>
+
+      <!-- Left Navigation Sidebar -->
+      <aside id="sidebar" class="sidebar" aria-label="Sidebar">
+        <div class="sidebar-mobile-head mobile-only">
+          <span class="brand-name">Navigation</span>
+          <button id="close-drawer-btn" class="icon-only" aria-label="Close navigation">&times;</button>
+        </div>
+
+        <div class="nav-scroll">
+          <div class="nav-heading">MENU</div>
+          <div class="nav-group">
+            <button class="nav-item active" data-tab="overview">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><rect x="3" y="3" width="7" height="9" rx="1"/><rect x="14" y="3" width="7" height="5" rx="1"/><rect x="14" y="12" width="7" height="9" rx="1"/><rect x="3" y="16" width="7" height="5" rx="1"/></svg>
+              <span>Dashboard</span>
+            </button>
+            <button class="nav-item" data-tab="users">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75"/></svg>
+              <span>Users</span>
+              <span id="nav-users-count" class="nav-badge">0</span>
+            </button>
+            <button class="nav-item" data-tab="keys">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4"/></svg>
+              <span>License Keys</span>
+              <span id="nav-keys-count" class="nav-badge">0</span>
+            </button>
+            <button class="nav-item" data-tab="hwids">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>
+              <span>HWID Access</span>
+              <span id="nav-hwids-count" class="nav-badge">0</span>
+            </button>
+            <button class="nav-item" data-tab="logs">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>
+              <span>Audit Logs</span>
+            </button>
+          </div>
+
+          <div class="nav-heading" style="margin-top:16px;">ACCOUNT</div>
+          <div class="nav-group">
+            <button class="nav-item" data-tab="settings">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+              <span>Settings</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="sidebar-footer">
+          <div class="user-chip">
+            <div id="admin-avatar" class="avatar">A</div>
+            <div class="user-chip-info">
+              <div id="admin-name-label" class="user-chip-name">admin</div>
+              <div class="muted text-xs">Administrator</div>
+            </div>
+          </div>
+          <div class="sidebar-stat-row">
+            <span class="muted text-xs">Active Users</span>
+            <span id="sidebar-active-num" class="sidebar-stat-val">0</span>
+          </div>
+          <button id="logout-btn" class="logout-row">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
+            <span>Logout</span>
+          </button>
+        </div>
+      </aside>
+
+      <!-- Main Workspace -->
+      <main class="content">
+        <div class="content-inner">
+          <!-- OVERVIEW -->
+          <section id="tab-overview" class="tab-panel active">
+            <!-- Quick Action Banners -->
+            <div class="panel-grid" style="margin-bottom:16px;">
+              <div class="action-banner" style="margin-bottom:0;">
+                <div class="action-banner-title">Authorize a PC HWID</div>
+                <div class="action-banner-sub">Enter the user's HWID so they can pass HWID check and log in.</div>
+                <form id="quick-hwid-form" class="action-banner-form">
+                  <input id="qh-hwid" type="text" placeholder="Paste PC HWID (e.g. a1b2c3d4-...)" required />
+                  <select id="qh-days" aria-label="HWID duration">
+                    <option value="1">1 Day</option>
+                    <option value="7">7 Days</option>
+                    <option value="30" selected>30 Days</option>
+                    <option value="90">90 Days</option>
+                    <option value="0">Lifetime</option>
+                  </select>
+                  <input id="qh-note" type="text" placeholder="Buyer name" style="max-width:130px;" />
+                  <button type="submit" class="btn btn-primary">Add HWID</button>
+                </form>
+              </div>
+
+              <div class="action-banner" style="margin-bottom:0;">
+                <div class="action-banner-title">Need a quick license key? Issue one here.</div>
+                <div class="action-banner-sub">Select a duration and create an instant client license key.</div>
+                <form id="quick-issue-form" class="action-banner-form">
+                  <select id="qi-days" aria-label="Key duration">
+                    <option value="1">1 Day</option>
+                    <option value="7">7 Days</option>
+                    <option value="30" selected>30 Days</option>
+                    <option value="90">90 Days</option>
+                    <option value="0">Lifetime</option>
+                  </select>
+                  <input id="qi-note" type="text" placeholder="Optional buyer note" />
+                  <button type="submit" class="btn btn-primary">Issue License</button>
+                </form>
+              </div>
+            </div>
+
+            <div class="section-header">
+              <div>
+                <h1 class="section-title">Dashboard Overview</h1>
+                <p class="section-sub">Live subscriptions, unused license keys, and client telemetry.</p>
+              </div>
+            </div>
+
+            <div class="kpi-row">
+              <div class="kpi-card">
+                <div class="kpi-label">Active Subscriptions</div>
+                <div id="stat-active-users" class="kpi-num">0</div>
+                <div id="stat-total-users" class="kpi-meta">0 registered accounts</div>
+              </div>
+              <div class="kpi-card">
+                <div class="kpi-label">Unused Keys</div>
+                <div id="stat-unused-keys" class="kpi-num">0</div>
+                <div id="stat-total-keys" class="kpi-meta">0 total · 0 redeemed</div>
+              </div>
+              <div class="kpi-card">
+                <div class="kpi-label">Authorized HWIDs</div>
+                <div id="stat-active-hwids" class="kpi-num">0</div>
+                <div id="stat-total-hwids" class="kpi-meta">0 registered PCs</div>
+              </div>
+              <div class="kpi-card">
+                <div class="kpi-label">Requests (24h)</div>
+                <div id="stat-logins-24h" class="kpi-num">0</div>
+                <div id="stat-success-rate" class="kpi-meta">0% success rate</div>
+              </div>
+              <div class="kpi-card">
+                <div class="kpi-label">Restricted</div>
+                <div id="stat-banned-expired" class="kpi-num">0</div>
+                <div id="stat-restricted-sub" class="kpi-meta">0 banned · 0 expired</div>
+              </div>
+            </div>
+
+            <div class="panel-grid">
+              <div class="panel">
+                <div class="panel-head">
+                  <div>
+                    <h2>Application Credentials</h2>
+                    <p class="muted text-xs">Used by your C# client to authenticate</p>
+                  </div>
+                  <div class="seg-tabs" id="snippet-tabs">
+                    <button class="seg active" data-lang="creds">Keys</button>
+                    <button class="seg" data-lang="csharp">C#</button>
+                    <button class="seg" data-lang="curl">cURL</button>
+                  </div>
+                </div>
+
+                <div id="snippet-creds" class="kv-list">
+                  <div class="kv-row">
+                    <span class="kv-k">Endpoint</span>
+                    <div class="kv-v">
+                      <code id="cred-url">-</code>
+                      <button class="mini-btn" data-copy="cred-url">Copy</button>
+                    </div>
+                  </div>
+                  <div class="kv-row">
+                    <span class="kv-k">App Name</span>
+                    <div class="kv-v">
+                      <code id="cred-name">-</code>
+                      <button class="mini-btn" data-copy="cred-name">Copy</button>
+                    </div>
+                  </div>
+                  <div class="kv-row">
+                    <span class="kv-k">Owner ID</span>
+                    <div class="kv-v">
+                      <code id="cred-owner">-</code>
+                      <button class="mini-btn" data-copy="cred-owner">Copy</button>
+                    </div>
+                  </div>
+                  <div class="kv-row">
+                    <span class="kv-k">App Secret</span>
+                    <div class="kv-v">
+                      <code id="cred-secret" class="truncate">-</code>
+                      <button type="button" id="toggle-secret-btn" class="mini-btn">Show</button>
+                      <button class="mini-btn" data-copy="cred-secret">Copy</button>
+                    </div>
+                  </div>
+                  <div class="kv-row">
+                    <span class="kv-k">Version</span>
+                    <div class="kv-v"><code id="cred-version">1.0</code></div>
+                  </div>
+                </div>
+
+                <div id="snippet-csharp" class="code-panel hidden">
+                  <pre id="csharp-code-pre"></pre>
+                  <button id="copy-csharp-btn" class="btn btn-outline btn-xs">Copy C# Config</button>
+                </div>
+
+                <div id="snippet-curl" class="code-panel hidden">
+                  <pre id="curl-code-pre"></pre>
+                  <button id="copy-curl-btn" class="btn btn-outline btn-xs">Copy cURL Test</button>
+                </div>
+              </div>
+
+              <div class="panel">
+                <div class="panel-head">
+                  <div>
+                    <h2>Authentication Stream</h2>
+                    <p class="muted text-xs">Latest client requests &amp; status breakdown</p>
+                  </div>
+                  <button class="btn btn-ghost btn-xs" data-goto="logs">All logs →</button>
+                </div>
+                <div id="traffic-chart" class="chart-strip"></div>
+                <div id="recent-logs-list" class="feed-list"></div>
+              </div>
+            </div>
+          </section>
+
+          <!-- USERS -->
+          <section id="tab-users" class="tab-panel">
+            <div class="section-header">
+              <div>
+                <h1 class="section-title">Your Users</h1>
+                <p class="section-sub">Manage client accounts, subscriptions, roles, and HWID bindings.</p>
+              </div>
+              <button id="btn-new-user" class="btn btn-primary btn-sm">+ Create User</button>
+            </div>
+
+            <div class="filter-toolbar">
+              <div class="seg-tabs scrollable-tabs" id="users-filter">
+                <button class="seg active" data-filter="all">All</button>
+                <button class="seg" data-filter="active">Active</button>
+                <button class="seg" data-filter="admin">Admin</button>
+                <button class="seg" data-filter="expired">Expired</button>
+                <button class="seg" data-filter="banned">Banned</button>
+              </div>
+              <input id="users-search" class="search-input" type="search" placeholder="Search by username, HWID, note..." />
+            </div>
+
+            <div class="panel flush">
+              <div class="table-scroll">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>Username</th>
+                      <th>Role</th>
+                      <th>Status</th>
+                      <th>Expires</th>
+                      <th>HWID</th>
+                      <th>Last Login</th>
+                      <th class="text-right">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody id="users-tbody"></tbody>
+                </table>
+              </div>
+            </div>
+          </section>
+
+          <!-- LICENSE KEYS -->
+          <section id="tab-keys" class="tab-panel">
+            <div class="section-header">
+              <div>
+                <h1 class="section-title">License Keys</h1>
+                <p class="section-sub">Generate, filter, copy, and manage activation keys.</p>
+              </div>
+              <div class="btn-group">
+                <button id="export-keys-btn" class="btn btn-outline btn-sm">Export Unused</button>
+                <button id="btn-gen-keys" class="btn btn-primary btn-sm">+ Generate Keys</button>
+              </div>
+            </div>
+
+            <div class="filter-toolbar">
+              <div class="seg-tabs scrollable-tabs" id="keys-filter">
+                <button class="seg active" data-filter="all">All</button>
+                <button class="seg" data-filter="unused">Unused</button>
+                <button class="seg" data-filter="used">Used</button>
+                <button class="seg" data-filter="banned">Banned</button>
+              </div>
+              <input id="keys-search" class="search-input" type="search" placeholder="Search by key, redeemed user, note..." />
+            </div>
+
+            <div class="panel flush">
+              <div class="table-scroll">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>License Key</th>
+                      <th>Role</th>
+                      <th>Duration / Expiry</th>
+                      <th>Status</th>
+                      <th>Redeemed By</th>
+                      <th>HWID</th>
+                      <th class="text-right">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody id="keys-tbody"></tbody>
+                </table>
+              </div>
+            </div>
+          </section>
+
+          <!-- HWID ACCESS -->
+          <section id="tab-hwids" class="tab-panel">
+            <div class="section-header">
+              <div>
+                <h1 class="section-title">HWID Access</h1>
+                <p class="section-sub">Authorize specific PC HWIDs for login and auto-delete unauthorized clients.</p>
+              </div>
+              <button id="btn-add-hwid" class="btn btn-primary btn-sm">+ Add HWID</button>
+            </div>
+
+            <div class="panel stack" style="margin-bottom:12px;">
+              <div class="panel-head" style="margin-bottom:0;">
+                <div>
+                  <h2>HWID Enforcement Policy</h2>
+                  <p class="muted text-xs">Controls how client executables handle unauthorized or mismatched HWIDs</p>
+                </div>
+              </div>
+              <div class="checks">
+                <label class="check-row">
+                  <input id="hwid-pol-startup" type="checkbox" />
+                  <span>Enforce HWID on Startup (check HWID when exe opens; unauthorized PCs delete exe)</span>
+                </label>
+                <label class="check-row">
+                  <input id="hwid-pol-whitelist" type="checkbox" />
+                  <span>Require HWID in this list for User &amp; License Key logins</span>
+                </label>
+                <label class="check-row">
+                  <input id="hwid-pol-autodel" type="checkbox" />
+                  <span>Auto-Delete client .exe on HWID mismatch or unauthorized HWID</span>
+                </label>
+              </div>
+            </div>
+
+            <div class="filter-toolbar">
+              <div class="seg-tabs scrollable-tabs" id="hwids-filter">
+                <button class="seg active" data-filter="all">All</button>
+                <button class="seg" data-filter="active">Active</button>
+                <button class="seg" data-filter="admin">Admin</button>
+                <button class="seg" data-filter="expired">Expired</button>
+                <button class="seg" data-filter="banned">Banned</button>
+              </div>
+              <input id="hwids-search" class="search-input" type="search" placeholder="Search by HWID, note..." />
+            </div>
+
+            <div class="panel flush">
+              <div class="table-scroll">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>HWID</th>
+                      <th>Role</th>
+                      <th>Status</th>
+                      <th>Expires</th>
+                      <th>Last Login</th>
+                      <th class="text-right">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody id="hwids-tbody"></tbody>
+                </table>
+              </div>
+            </div>
+          </section>
+
+          <!-- LOGS -->
+          <section id="tab-logs" class="tab-panel">
+            <div class="section-header">
+              <div>
+                <h1 class="section-title">Audit Logs</h1>
+                <p class="section-sub">Complete history of client logins, key activations, and errors.</p>
+              </div>
+              <div class="btn-group">
+                <button id="refresh-logs-btn" class="btn btn-outline btn-sm">Refresh</button>
+                <button id="clear-logs-btn" class="btn btn-danger btn-sm">Clear All</button>
+              </div>
+            </div>
+
+            <div class="filter-toolbar">
+              <div class="muted text-xs">Showing latest authentication events</div>
+              <input id="logs-search" class="search-input" type="search" placeholder="Search by user, IP, action, message..." />
+            </div>
+
+            <div class="panel flush">
+              <div class="table-scroll">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>Timestamp</th>
+                      <th>Action</th>
+                      <th>Subject</th>
+                      <th>Status</th>
+                      <th>Message</th>
+                      <th>IP</th>
+                      <th>HWID</th>
+                    </tr>
+                  </thead>
+                  <tbody id="logs-tbody"></tbody>
+                </table>
+              </div>
+            </div>
+          </section>
+
+          <!-- SETTINGS -->
+          <section id="tab-settings" class="tab-panel">
+            <div class="section-header">
+              <div>
+                <h1 class="section-title">Settings</h1>
+                <p class="section-sub">Configure client authentication rules, webhook alerts, and admin access.</p>
+              </div>
+            </div>
+
+            <div class="settings-layout">
+              <form id="app-settings-form" class="panel stack">
+                <div class="panel-head" style="margin-bottom:4px;">
+                  <div>
+                    <h2>Application Configuration</h2>
+                    <p class="muted text-xs">Changes apply immediately to all client API requests</p>
+                  </div>
+                </div>
+                <div class="grid-2">
+                  <div class="field">
+                    <label for="set-app-name">Application Name</label>
+                    <input id="set-app-name" type="text" required />
+                  </div>
+                  <div class="field">
+                    <label for="set-version">Required Client Version</label>
+                    <input id="set-version" type="text" required />
+                  </div>
+                </div>
+                <div class="field">
+                  <label for="set-webhook">Discord Webhook URL</label>
+                  <input id="set-webhook" type="url" placeholder="https://discord.com/api/webhooks/..." />
+                </div>
+                <div class="field">
+                  <label for="set-maint-msg">Maintenance Notice</label>
+                  <input id="set-maint-msg" type="text" />
+                </div>
+                <div class="checks">
+                  <label class="check-row">
+                    <input id="set-maint-mode" type="checkbox" />
+                    <span>Enable Maintenance Mode (reject client logins)</span>
+                  </label>
+                  <label class="check-row">
+                    <input id="set-hwid-default" type="checkbox" />
+                    <span>Enable HWID Lock by default for new accounts</span>
+                  </label>
+                  <label class="check-row">
+                    <input id="set-hwid-startup" type="checkbox" />
+                    <span>Enforce HWID Whitelist on Startup (/api/v1/init)</span>
+                  </label>
+                  <label class="check-row">
+                    <input id="set-hwid-whitelist" type="checkbox" />
+                    <span>Require HWID Whitelist for User &amp; Key logins</span>
+                  </label>
+                  <label class="check-row">
+                    <input id="set-hwid-autodel" type="checkbox" />
+                    <span>Auto-Delete client .exe on HWID mismatch / unauthorized HWID</span>
+                  </label>
+                </div>
+                <div class="btn-group">
+                  <button type="submit" class="btn btn-primary btn-sm">Save Changes</button>
+                  <button type="button" id="regen-secret-btn" class="btn btn-danger btn-sm">Rotate App Secret</button>
+                </div>
+              </form>
+
+              <form id="admin-pass-form" class="panel stack">
+                <div class="panel-head" style="margin-bottom:4px;">
+                  <div>
+                    <h2>Administrator Access</h2>
+                    <p class="muted text-xs">Update console sign-in username and password</p>
+                  </div>
+                </div>
+                <div class="field">
+                  <label for="set-admin-user">Admin Username</label>
+                  <input id="set-admin-user" type="text" required />
+                </div>
+                <div class="field">
+                  <label for="set-curr-pass">Current Password</label>
+                  <input id="set-curr-pass" type="password" required />
+                </div>
+                <div class="field">
+                  <label for="set-new-pass">New Password (optional)</label>
+                  <input id="set-new-pass" type="password" placeholder="Min 6 characters" />
+                </div>
+                <button type="submit" class="btn btn-primary btn-sm">Update Credentials</button>
+              </form>
+            </div>
+          </section>
+        </div>
+      </main>
+    </div>
+  </div>
+
+  <!-- Modal -->
+  <div id="modal-backdrop" class="modal-backdrop hidden">
+    <div class="modal-card" role="dialog" aria-modal="true">
+      <div class="modal-head">
+        <h3 id="modal-title">Modal</h3>
+        <button id="modal-close" class="icon-only" aria-label="Close">&times;</button>
+      </div>
+      <div id="modal-body"></div>
+    </div>
+  </div>
+
+  <script src="/app.js?v=4"></script>
+</body>
+</html>
