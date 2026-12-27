@@ -97,7 +97,8 @@ public sealed class AuthRepository
 
             CREATE TABLE IF NOT EXISTS auth_users (
                 id {idCol},
-                username TEXT NOT NULL UNIQUE,
+                app_id BIGINT NOT NULL DEFAULT 1,
+                username TEXT NOT NULL,
                 password_hash TEXT NOT NULL,
                 role TEXT NOT NULL DEFAULT 'client',
                 hwid TEXT NOT NULL DEFAULT '',
@@ -109,7 +110,8 @@ public sealed class AuthRepository
                 last_login_at BIGINT NULL,
                 last_ip TEXT NOT NULL DEFAULT '',
                 created_at BIGINT NOT NULL,
-                hw_proof TEXT NOT NULL DEFAULT ''
+                hw_proof TEXT NOT NULL DEFAULT '',
+                UNIQUE (app_id, username)
             );
 
             CREATE TABLE IF NOT EXISTS license_keys (
@@ -130,7 +132,8 @@ public sealed class AuthRepository
 
             CREATE TABLE IF NOT EXISTS hwid_entries (
                 id {idCol},
-                hwid TEXT NOT NULL UNIQUE,
+                app_id BIGINT NOT NULL DEFAULT 1,
+                hwid TEXT NOT NULL,
                 role TEXT NOT NULL DEFAULT 'client',
                 expires_at BIGINT NULL,
                 banned INTEGER NOT NULL DEFAULT 0,
@@ -139,7 +142,8 @@ public sealed class AuthRepository
                 last_login_at BIGINT NULL,
                 last_ip TEXT NOT NULL DEFAULT '',
                 created_at BIGINT NOT NULL,
-                hw_proof TEXT NOT NULL DEFAULT ''
+                hw_proof TEXT NOT NULL DEFAULT '',
+                UNIQUE (app_id, hwid)
             );
 
             CREATE TABLE IF NOT EXISTS blocked_hwids (
@@ -203,6 +207,29 @@ public sealed class AuthRepository
                 created_at BIGINT NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS custom_apps (
+                id {idCol},
+                app_name TEXT NOT NULL UNIQUE,
+                owner_id TEXT NOT NULL,
+                app_secret TEXT NOT NULL,
+                version TEXT NOT NULL DEFAULT '1.0',
+                maintenance_mode INTEGER NOT NULL DEFAULT 0,
+                maintenance_message TEXT NOT NULL DEFAULT '',
+                discord_webhook TEXT NOT NULL DEFAULT '',
+                is_default INTEGER NOT NULL DEFAULT 0,
+                created_at BIGINT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS resellers (
+                id {idCol},
+                username TEXT NOT NULL UNIQUE,
+                password_hash TEXT NOT NULL,
+                app_id BIGINT NOT NULL DEFAULT 1,
+                banned INTEGER NOT NULL DEFAULT 0,
+                note TEXT NOT NULL DEFAULT '',
+                created_at BIGINT NOT NULL
+            );
+
             CREATE TABLE IF NOT EXISTS auth_logs (
                 id {idCol},
                 username TEXT NOT NULL DEFAULT '',
@@ -229,6 +256,25 @@ public sealed class AuthRepository
         EnsureColumn(conn, "hwid_entries", "shadow_banned", "INTEGER NOT NULL DEFAULT 0");
         EnsureColumn(conn, "auth_sessions", "hw_proof", "TEXT NOT NULL DEFAULT ''");
         EnsureColumn(conn, "auth_sessions", "manifest_hash", "TEXT NOT NULL DEFAULT ''");
+        EnsureColumn(conn, "auth_users", "app_id", "BIGINT NOT NULL DEFAULT 1");
+        EnsureColumn(conn, "license_keys", "app_id", "BIGINT NOT NULL DEFAULT 1");
+        EnsureColumn(conn, "hwid_entries", "app_id", "BIGINT NOT NULL DEFAULT 1");
+        EnsureColumn(conn, "auth_sessions", "app_id", "BIGINT NOT NULL DEFAULT 1");
+        EnsureColumn(conn, "auth_logs", "app_id", "BIGINT NOT NULL DEFAULT 1");
+
+        if (_isPostgres)
+        {
+            try
+            {
+                Execute(conn, @"
+                    ALTER TABLE auth_users DROP CONSTRAINT IF EXISTS auth_users_username_key;
+                    ALTER TABLE hwid_entries DROP CONSTRAINT IF EXISTS hwid_entries_hwid_key;
+                    CREATE UNIQUE INDEX IF NOT EXISTS idx_auth_users_app_username ON auth_users (app_id, LOWER(username));
+                    CREATE UNIQUE INDEX IF NOT EXISTS idx_hwid_entries_app_hwid ON hwid_entries (app_id, LOWER(hwid));
+                ");
+            }
+            catch { }
+        }
 
         Execute(conn, @"
             CREATE INDEX IF NOT EXISTS idx_auth_users_lower_username ON auth_users (LOWER(username));
@@ -237,6 +283,7 @@ public sealed class AuthRepository
             CREATE INDEX IF NOT EXISTS idx_blocked_hwids_lower_hwid ON blocked_hwids (LOWER(hwid));
             CREATE INDEX IF NOT EXISTS idx_auth_sessions_hwid ON auth_sessions (LOWER(hwid));
             CREATE INDEX IF NOT EXISTS idx_auth_logs_created_at ON auth_logs (created_at);
+            CREATE INDEX IF NOT EXISTS idx_auth_logs_app_id ON auth_logs (app_id, id DESC);
         ");
 
         long count = ScalarLong(conn, "SELECT COUNT(*) FROM app_settings WHERE id = 1");
@@ -287,7 +334,26 @@ public sealed class AuthRepository
         }
 
         _cachedSettings = ReadSettingsFromDb(conn);
+        EnsureSeedDefaultApp(conn, _cachedSettings);
         EnsureSeedAdminHwid(conn);
+    }
+
+    private static void EnsureSeedDefaultApp(DbConnection conn, AppSettings s)
+    {
+        long existing = ScalarLong(conn, "SELECT COUNT(*) FROM custom_apps");
+        if (existing > 0) return;
+        long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        Execute(conn, @"
+            INSERT INTO custom_apps (app_name, owner_id, app_secret, version, maintenance_mode, maintenance_message, discord_webhook, is_default, created_at)
+            VALUES (@n, @o, @sec, @v, @m, @mm, @dw, 1, @now)",
+            ("@n", s.AppName),
+            ("@o", s.OwnerId),
+            ("@sec", s.AppSecret),
+            ("@v", s.Version),
+            ("@m", s.MaintenanceMode ? 1 : 0),
+            ("@mm", s.MaintenanceMessage ?? ""),
+            ("@dw", s.DiscordWebhook ?? ""),
+            ("@now", now));
     }
 
     private static void EnsureSeedAdminHwid(DbConnection conn)
@@ -436,6 +502,16 @@ public sealed class AuthRepository
             ("@now", now)
         );
         _cachedSettings = ReadSettingsFromDb(conn);
+        Execute(conn, @"
+            UPDATE custom_apps SET
+                app_name = @n, version = @v, maintenance_mode = @m,
+                maintenance_message = @mm, discord_webhook = @dw
+            WHERE is_default = 1",
+            ("@n", _cachedSettings.AppName),
+            ("@v", _cachedSettings.Version),
+            ("@m", _cachedSettings.MaintenanceMode ? 1 : 0),
+            ("@mm", _cachedSettings.MaintenanceMessage ?? ""),
+            ("@dw", _cachedSettings.DiscordWebhook ?? ""));
     }
 
     public void UpdateHwidPolicy(UpdateHwidPolicyRequest req)
@@ -455,6 +531,16 @@ public sealed class AuthRepository
             ("@now", now)
         );
         _cachedSettings = ReadSettingsFromDb(conn);
+        Execute(conn, @"
+            UPDATE custom_apps SET
+                app_name = @n, version = @v, maintenance_mode = @m,
+                maintenance_message = @mm, discord_webhook = @dw
+            WHERE is_default = 1",
+            ("@n", _cachedSettings.AppName),
+            ("@v", _cachedSettings.Version),
+            ("@m", _cachedSettings.MaintenanceMode ? 1 : 0),
+            ("@mm", _cachedSettings.MaintenanceMessage ?? ""),
+            ("@dw", _cachedSettings.DiscordWebhook ?? ""));
     }
 
     public string RegenerateAppSecret()
@@ -464,6 +550,7 @@ public sealed class AuthRepository
         long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
         Execute(conn, "UPDATE app_settings SET app_secret = @s, updated_at = @now WHERE id = 1",
             ("@s", newSecret), ("@now", now));
+        Execute(conn, "UPDATE custom_apps SET app_secret = @s WHERE is_default = 1", ("@s", newSecret));
         _cachedSettings = ReadSettingsFromDb(conn);
         return newSecret;
     }
@@ -483,22 +570,42 @@ public sealed class AuthRepository
                 ("@u", newUsername), ("@p", newPasswordHash), ("@now", now));
         }
         _cachedSettings = ReadSettingsFromDb(conn);
+        Execute(conn, @"
+            UPDATE custom_apps SET
+                app_name = @n, version = @v, maintenance_mode = @m,
+                maintenance_message = @mm, discord_webhook = @dw
+            WHERE is_default = 1",
+            ("@n", _cachedSettings.AppName),
+            ("@v", _cachedSettings.Version),
+            ("@m", _cachedSettings.MaintenanceMode ? 1 : 0),
+            ("@mm", _cachedSettings.MaintenanceMessage ?? ""),
+            ("@dw", _cachedSettings.DiscordWebhook ?? ""));
     }
 
-    public DashboardStats GetStats()
+    public DashboardStats GetStats(long? appId = null)
     {
         using var conn = OpenConnection();
         long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
         long dayAgo = now - 86400;
+        string appFilter = appId.HasValue ? " WHERE app_id = @app_id" : "";
+        string appAnd = appId.HasValue ? " AND app_id = @app_id" : "";
 
         int totalUsers = 0, bannedUsers = 0, expiredUsers = 0, activeUsers = 0;
-        using (var cmd = CreateCommand(conn, @"
-            SELECT
-                COUNT(*),
-                COALESCE(SUM(CASE WHEN banned = 1 THEN 1 ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN banned = 0 AND expires_at IS NOT NULL AND expires_at <= @now THEN 1 ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN banned = 0 AND (expires_at IS NULL OR expires_at > @now) THEN 1 ELSE 0 END), 0)
-            FROM auth_users", ("@now", now)))
+        using (var cmd = appId.HasValue
+            ? CreateCommand(conn, $@"
+                SELECT
+                    COUNT(*),
+                    COALESCE(SUM(CASE WHEN banned = 1 THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN banned = 0 AND expires_at IS NOT NULL AND expires_at <= @now THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN banned = 0 AND (expires_at IS NULL OR expires_at > @now) THEN 1 ELSE 0 END), 0)
+                FROM auth_users WHERE app_id = @app_id", ("@now", now), ("@app_id", appId.Value))
+            : CreateCommand(conn, @"
+                SELECT
+                    COUNT(*),
+                    COALESCE(SUM(CASE WHEN banned = 1 THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN banned = 0 AND expires_at IS NOT NULL AND expires_at <= @now THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN banned = 0 AND (expires_at IS NULL OR expires_at > @now) THEN 1 ELSE 0 END), 0)
+                FROM auth_users", ("@now", now)))
         using (var r = cmd.ExecuteReader())
         {
             if (r.Read())
@@ -511,12 +618,19 @@ public sealed class AuthRepository
         }
 
         int totalKeys = 0, unusedKeys = 0, usedKeys = 0;
-        using (var cmd = CreateCommand(conn, @"
-            SELECT
-                COUNT(*),
-                COALESCE(SUM(CASE WHEN used = 0 AND banned = 0 THEN 1 ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN used = 1 THEN 1 ELSE 0 END), 0)
-            FROM license_keys"))
+        using (var cmd = appId.HasValue
+            ? CreateCommand(conn, @"
+                SELECT
+                    COUNT(*),
+                    COALESCE(SUM(CASE WHEN used = 0 AND banned = 0 THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN used = 1 THEN 1 ELSE 0 END), 0)
+                FROM license_keys WHERE app_id = @app_id", ("@app_id", appId.Value))
+            : CreateCommand(conn, @"
+                SELECT
+                    COUNT(*),
+                    COALESCE(SUM(CASE WHEN used = 0 AND banned = 0 THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN used = 1 THEN 1 ELSE 0 END), 0)
+                FROM license_keys"))
         using (var r = cmd.ExecuteReader())
         {
             if (r.Read())
@@ -528,11 +642,17 @@ public sealed class AuthRepository
         }
 
         int totalHwids = 0, activeHwids = 0;
-        using (var cmd = CreateCommand(conn, @"
-            SELECT
-                COUNT(*),
-                COALESCE(SUM(CASE WHEN banned = 0 AND (expires_at IS NULL OR expires_at > @now) THEN 1 ELSE 0 END), 0)
-            FROM hwid_entries", ("@now", now)))
+        using (var cmd = appId.HasValue
+            ? CreateCommand(conn, @"
+                SELECT
+                    COUNT(*),
+                    COALESCE(SUM(CASE WHEN banned = 0 AND (expires_at IS NULL OR expires_at > @now) THEN 1 ELSE 0 END), 0)
+                FROM hwid_entries WHERE app_id = @app_id", ("@now", now), ("@app_id", appId.Value))
+            : CreateCommand(conn, @"
+                SELECT
+                    COUNT(*),
+                    COALESCE(SUM(CASE WHEN banned = 0 AND (expires_at IS NULL OR expires_at > @now) THEN 1 ELSE 0 END), 0)
+                FROM hwid_entries", ("@now", now)))
         using (var r = cmd.ExecuteReader())
         {
             if (r.Read())
@@ -548,27 +668,35 @@ public sealed class AuthRepository
         return new DashboardStats(totalUsers, activeUsers, bannedUsers, expiredUsers, totalKeys, unusedKeys, usedKeys, totalHwids, activeHwids, blockedHwids, logins24h);
     }
 
-    public List<AuthUser> GetUsers(string? search = null)
+    public List<AuthUser> GetUsers(string? search = null, long? appId = null)
     {
         using var conn = OpenConnection();
-        string sql = string.IsNullOrWhiteSpace(search)
-            ? "SELECT * FROM auth_users ORDER BY id DESC"
-            : "SELECT * FROM auth_users WHERE LOWER(username) LIKE @q OR LOWER(note) LIKE @q OR LOWER(hwid) LIKE @q ORDER BY id DESC";
+        bool hasSearch = !string.IsNullOrWhiteSpace(search);
+        string sql = (appId.HasValue, hasSearch) switch
+        {
+            (true, true) => "SELECT * FROM auth_users WHERE app_id = @app_id AND (LOWER(username) LIKE @q OR LOWER(note) LIKE @q OR LOWER(hwid) LIKE @q) ORDER BY id DESC",
+            (true, false) => "SELECT * FROM auth_users WHERE app_id = @app_id ORDER BY id DESC",
+            (false, true) => "SELECT * FROM auth_users WHERE LOWER(username) LIKE @q OR LOWER(note) LIKE @q OR LOWER(hwid) LIKE @q ORDER BY id DESC",
+            _ => "SELECT * FROM auth_users ORDER BY id DESC"
+        };
 
-        using var cmd = string.IsNullOrWhiteSpace(search)
-            ? CreateCommand(conn, sql)
-            : CreateCommand(conn, sql, ("@q", $"%{search.Trim().ToLowerInvariant()}%"));
+        var parms = new List<(string, object)>();
+        if (appId.HasValue) parms.Add(("@app_id", appId.Value));
+        if (hasSearch) parms.Add(("@q", $"%{search!.Trim().ToLowerInvariant()}%"));
 
+        using var cmd = CreateCommand(conn, sql, parms.ToArray());
         var list = new List<AuthUser>();
         using var r = cmd.ExecuteReader();
         while (r.Read()) list.Add(ReadUser(r));
         return list;
     }
 
-    public AuthUser? GetUserByUsername(string username)
+    public AuthUser? GetUserByUsername(string username, long appId = 1)
     {
         using var conn = OpenConnection();
-        using var cmd = CreateCommand(conn, "SELECT * FROM auth_users WHERE LOWER(username) = LOWER(@u) LIMIT 1", ("@u", username.Trim()));
+        using var cmd = CreateCommand(conn,
+            "SELECT * FROM auth_users WHERE app_id = @app_id AND LOWER(username) = LOWER(@u) LIMIT 1",
+            ("@app_id", appId), ("@u", username.Trim()));
         using var r = cmd.ExecuteReader();
         return r.Read() ? ReadUser(r) : null;
     }
@@ -581,7 +709,7 @@ public sealed class AuthRepository
         return r.Read() ? ReadUser(r) : null;
     }
 
-    public AuthUser CreateUser(string username, string password, string role, int durationDays, bool hwidLock, string note, string? hwid = null)
+    public AuthUser CreateUser(string username, string password, string role, int durationDays, bool hwidLock, string note, string? hwid = null, long appId = 1)
     {
         using var conn = OpenConnection();
         long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
@@ -589,8 +717,8 @@ public sealed class AuthRepository
         string cleanRole = role.Equals("admin", StringComparison.OrdinalIgnoreCase) ? "admin" : "client";
 
         long id = ScalarLong(conn, @"
-            INSERT INTO auth_users (username, password_hash, role, hwid, hwid_lock, expires_at, banned, ban_reason, note, last_login_at, last_ip, created_at)
-            VALUES (@u, @p, @role, @hwid, @hwid_lock, @exp, 0, '', @note, NULL, '', @now)
+            INSERT INTO auth_users (username, password_hash, role, hwid, hwid_lock, expires_at, banned, ban_reason, note, last_login_at, last_ip, created_at, app_id)
+            VALUES (@u, @p, @role, @hwid, @hwid_lock, @exp, 0, '', @note, NULL, '', @now, @app_id)
             RETURNING id",
             ("@u", username.Trim()),
             ("@p", SecurityHelper.HashPassword(password)),
@@ -599,7 +727,8 @@ public sealed class AuthRepository
             ("@hwid_lock", hwidLock ? 1 : 0),
             ("@exp", (object?)expiresAt ?? DBNull.Value),
             ("@note", (note ?? "").Trim()),
-            ("@now", now)
+            ("@now", now),
+            ("@app_id", appId)
         );
         return GetUserById(id)!;
     }
@@ -695,32 +824,48 @@ public sealed class AuthRepository
         );
     }
 
-    public List<LicenseKey> GetKeys(string? search = null)
+    public List<LicenseKey> GetKeys(string? search = null, long? appId = null)
     {
         using var conn = OpenConnection();
-        string sql = string.IsNullOrWhiteSpace(search)
-            ? "SELECT * FROM license_keys ORDER BY id DESC"
-            : "SELECT * FROM license_keys WHERE LOWER(license_key) LIKE @q OR LOWER(used_by) LIKE @q OR LOWER(note) LIKE @q ORDER BY id DESC";
+        bool hasSearch = !string.IsNullOrWhiteSpace(search);
+        string sql = (appId.HasValue, hasSearch) switch
+        {
+            (true, true) => "SELECT * FROM license_keys WHERE app_id = @app_id AND (LOWER(license_key) LIKE @q OR LOWER(used_by) LIKE @q OR LOWER(note) LIKE @q) ORDER BY id DESC",
+            (true, false) => "SELECT * FROM license_keys WHERE app_id = @app_id ORDER BY id DESC",
+            (false, true) => "SELECT * FROM license_keys WHERE LOWER(license_key) LIKE @q OR LOWER(used_by) LIKE @q OR LOWER(note) LIKE @q ORDER BY id DESC",
+            _ => "SELECT * FROM license_keys ORDER BY id DESC"
+        };
 
-        using var cmd = string.IsNullOrWhiteSpace(search)
-            ? CreateCommand(conn, sql)
-            : CreateCommand(conn, sql, ("@q", $"%{search.Trim().ToLowerInvariant()}%"));
+        var parms = new List<(string, object)>();
+        if (appId.HasValue) parms.Add(("@app_id", appId.Value));
+        if (hasSearch) parms.Add(("@q", $"%{search!.Trim().ToLowerInvariant()}%"));
 
+        using var cmd = CreateCommand(conn, sql, parms.ToArray());
         var list = new List<LicenseKey>();
         using var r = cmd.ExecuteReader();
         while (r.Read()) list.Add(ReadKey(r));
         return list;
     }
 
-    public LicenseKey? GetKeyByValue(string key)
+    public LicenseKey? GetKeyById(long id)
     {
         using var conn = OpenConnection();
-        using var cmd = CreateCommand(conn, "SELECT * FROM license_keys WHERE LOWER(license_key) = LOWER(@k) LIMIT 1", ("@k", key.Trim()));
+        using var cmd = CreateCommand(conn, "SELECT * FROM license_keys WHERE id = @id LIMIT 1", ("@id", id));
         using var r = cmd.ExecuteReader();
         return r.Read() ? ReadKey(r) : null;
     }
 
-    public List<LicenseKey> GenerateKeys(int count, string prefix, string role, int durationDays, bool hwidLock, string note, string? hwid = null)
+    public LicenseKey? GetKeyByValue(string key, long appId = 1)
+    {
+        using var conn = OpenConnection();
+        using var cmd = CreateCommand(conn,
+            "SELECT * FROM license_keys WHERE app_id = @app_id AND LOWER(license_key) = LOWER(@k) LIMIT 1",
+            ("@app_id", appId), ("@k", key.Trim()));
+        using var r = cmd.ExecuteReader();
+        return r.Read() ? ReadKey(r) : null;
+    }
+
+    public List<LicenseKey> GenerateKeys(int count, string prefix, string role, int durationDays, bool hwidLock, string note, string? hwid = null, long appId = 1)
     {
         int clampedCount = Math.Clamp(count, 1, 100);
         string cleanRole = role.Equals("admin", StringComparison.OrdinalIgnoreCase) ? "admin" : "client";
@@ -733,8 +878,8 @@ public sealed class AuthRepository
         {
             string key = SecurityHelper.GenerateLicenseKey(prefix);
             long id = ScalarLong(conn, @"
-                INSERT INTO license_keys (license_key, role, duration_days, hwid, hwid_lock, used, used_by, used_at, expires_at, banned, note, created_at)
-                VALUES (@k, @role, @days, @hwid, @hwid_lock, 0, '', NULL, NULL, 0, @note, @now)
+                INSERT INTO license_keys (license_key, role, duration_days, hwid, hwid_lock, used, used_by, used_at, expires_at, banned, note, created_at, app_id)
+                VALUES (@k, @role, @days, @hwid, @hwid_lock, 0, '', NULL, NULL, 0, @note, @now, @app_id)
                 RETURNING id",
                 ("@k", key),
                 ("@role", cleanRole),
@@ -742,9 +887,10 @@ public sealed class AuthRepository
                 ("@hwid", cleanHwid),
                 ("@hwid_lock", hwidLock ? 1 : 0),
                 ("@note", (note ?? "").Trim()),
-                ("@now", now)
+                ("@now", now),
+                ("@app_id", appId)
             );
-            created.Add(new LicenseKey(id, key, cleanRole, Math.Max(0, durationDays), cleanHwid, hwidLock, false, "", null, null, false, (note ?? "").Trim(), now));
+            created.Add(new LicenseKey(id, key, cleanRole, Math.Max(0, durationDays), cleanHwid, hwidLock, false, "", null, null, false, (note ?? "").Trim(), now, appId));
         }
         return created;
     }
@@ -787,28 +933,36 @@ public sealed class AuthRepository
         return Execute(conn, "DELETE FROM license_keys WHERE id = @id", ("@id", id)) > 0;
     }
 
-    public List<HwidEntry> GetHwidEntries(string? search = null)
+    public List<HwidEntry> GetHwidEntries(string? search = null, long? appId = null)
     {
         using var conn = OpenConnection();
-        string sql = string.IsNullOrWhiteSpace(search)
-            ? "SELECT * FROM hwid_entries ORDER BY id DESC"
-            : "SELECT * FROM hwid_entries WHERE LOWER(hwid) LIKE @q OR LOWER(note) LIKE @q ORDER BY id DESC";
+        bool hasSearch = !string.IsNullOrWhiteSpace(search);
+        string sql = (appId.HasValue, hasSearch) switch
+        {
+            (true, true) => "SELECT * FROM hwid_entries WHERE app_id = @app_id AND (LOWER(hwid) LIKE @q OR LOWER(note) LIKE @q) ORDER BY id DESC",
+            (true, false) => "SELECT * FROM hwid_entries WHERE app_id = @app_id ORDER BY id DESC",
+            (false, true) => "SELECT * FROM hwid_entries WHERE LOWER(hwid) LIKE @q OR LOWER(note) LIKE @q ORDER BY id DESC",
+            _ => "SELECT * FROM hwid_entries ORDER BY id DESC"
+        };
 
-        using var cmd = string.IsNullOrWhiteSpace(search)
-            ? CreateCommand(conn, sql)
-            : CreateCommand(conn, sql, ("@q", $"%{search.Trim().ToLowerInvariant()}%"));
+        var parms = new List<(string, object)>();
+        if (appId.HasValue) parms.Add(("@app_id", appId.Value));
+        if (hasSearch) parms.Add(("@q", $"%{search!.Trim().ToLowerInvariant()}%"));
 
+        using var cmd = CreateCommand(conn, sql, parms.ToArray());
         var list = new List<HwidEntry>();
         using var r = cmd.ExecuteReader();
         while (r.Read()) list.Add(ReadHwidEntry(r));
         return list;
     }
 
-    public HwidEntry? GetHwidEntryByValue(string hwid)
+    public HwidEntry? GetHwidEntryByValue(string hwid, long appId = 1)
     {
         if (string.IsNullOrWhiteSpace(hwid)) return null;
         using var conn = OpenConnection();
-        using var cmd = CreateCommand(conn, "SELECT * FROM hwid_entries WHERE LOWER(hwid) = LOWER(@h) LIMIT 1", ("@h", hwid.Trim()));
+        using var cmd = CreateCommand(conn,
+            "SELECT * FROM hwid_entries WHERE app_id = @app_id AND LOWER(hwid) = LOWER(@h) LIMIT 1",
+            ("@app_id", appId), ("@h", hwid.Trim()));
         using var r = cmd.ExecuteReader();
         return r.Read() ? ReadHwidEntry(r) : null;
     }
@@ -821,7 +975,7 @@ public sealed class AuthRepository
         return r.Read() ? ReadHwidEntry(r) : null;
     }
 
-    public HwidEntry CreateHwidEntry(string hwid, string role, int durationDays, string note)
+    public HwidEntry CreateHwidEntry(string hwid, string role, int durationDays, string note, long appId = 1)
     {
         using var conn = OpenConnection();
         long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
@@ -829,14 +983,15 @@ public sealed class AuthRepository
         string cleanRole = role.Equals("admin", StringComparison.OrdinalIgnoreCase) ? "admin" : "client";
 
         long id = ScalarLong(conn, @"
-            INSERT INTO hwid_entries (hwid, role, expires_at, banned, ban_reason, note, last_login_at, last_ip, created_at)
-            VALUES (@h, @role, @exp, 0, '', @note, NULL, '', @now)
+            INSERT INTO hwid_entries (hwid, role, expires_at, banned, ban_reason, note, last_login_at, last_ip, created_at, app_id)
+            VALUES (@h, @role, @exp, 0, '', @note, NULL, '', @now, @app_id)
             RETURNING id",
             ("@h", hwid.Trim()),
             ("@role", cleanRole),
             ("@exp", (object?)expiresAt ?? DBNull.Value),
             ("@note", (note ?? "").Trim()),
-            ("@now", now)
+            ("@now", now),
+            ("@app_id", appId)
         );
         return GetHwidEntryById(id)!;
     }
@@ -1019,7 +1174,7 @@ public sealed class AuthRepository
         }
     }
 
-    public BlockedHwid? UnblockHwid(long id, bool appendToWhitelist = false)
+    public BlockedHwid? UnblockHwid(long id, bool appendToWhitelist = false, long appId = 1)
     {
         var existing = GetBlockedHwidById(id);
         if (existing is null) return null;
@@ -1031,24 +1186,24 @@ public sealed class AuthRepository
         Execute(conn, "UPDATE hwid_entries SET banned = 0, ban_reason = '' WHERE LOWER(hwid) = LOWER(@h) AND banned = 1",
             ("@h", existing.Hwid));
 
-        if (appendToWhitelist && GetHwidEntryByValue(existing.Hwid) is null)
+        if (appendToWhitelist && GetHwidEntryByValue(existing.Hwid, appId) is null)
         {
             string note = string.IsNullOrWhiteSpace(existing.AttemptedUser)
                 ? "Unblocked via Admin"
                 : $"Unblocked ({existing.AttemptedUser})";
-            CreateHwidEntry(existing.Hwid, "client", 30, note);
+            CreateHwidEntry(existing.Hwid, "client", 30, note, appId);
         }
 
         return existing;
     }
 
-    public void CreateSession(string sessionId, string subject, string role, string hwid, long issuedAt, long expiresAt, string ip, string hwProof = "", string manifestHash = "")
+    public void CreateSession(string sessionId, string subject, string role, string hwid, long issuedAt, long expiresAt, string ip, string hwProof = "", string manifestHash = "", long appId = 1)
     {
         using var conn = OpenConnection();
         Execute(conn, "DELETE FROM auth_sessions WHERE expires_at < @old OR revoked = 1", ("@old", issuedAt - 86400));
         Execute(conn, @"
-            INSERT INTO auth_sessions (session_id, subject, role, hwid, issued_at, expires_at, revoked, last_seen_at, last_ip, hw_proof, manifest_hash)
-            VALUES (@sid, @sub, @role, @h, @iat, @exp, 0, @iat, @ip, @hp, @mh)",
+            INSERT INTO auth_sessions (session_id, subject, role, hwid, issued_at, expires_at, revoked, last_seen_at, last_ip, hw_proof, manifest_hash, app_id)
+            VALUES (@sid, @sub, @role, @h, @iat, @exp, 0, @iat, @ip, @hp, @mh, @app_id)",
             ("@sid", sessionId),
             ("@sub", subject ?? ""),
             ("@role", role ?? "client"),
@@ -1057,7 +1212,8 @@ public sealed class AuthRepository
             ("@exp", expiresAt),
             ("@ip", ip ?? ""),
             ("@hp", hwProof ?? ""),
-            ("@mh", manifestHash ?? "")
+            ("@mh", manifestHash ?? ""),
+            ("@app_id", appId)
         );
     }
 
@@ -1070,6 +1226,7 @@ public sealed class AuthRepository
         if (!r.Read()) return null;
         int hpOrd = r.GetOrdinal("hw_proof");
         int mhOrd = r.GetOrdinal("manifest_hash");
+        int appOrd = r.GetOrdinal("app_id");
         return new AuthSession(
             r.GetString(r.GetOrdinal("session_id")),
             r.GetString(r.GetOrdinal("subject")),
@@ -1081,8 +1238,195 @@ public sealed class AuthRepository
             r.GetInt64(r.GetOrdinal("last_seen_at")),
             r.GetString(r.GetOrdinal("last_ip")),
             r.IsDBNull(hpOrd) ? "" : r.GetString(hpOrd),
-            r.IsDBNull(mhOrd) ? "" : r.GetString(mhOrd)
+            r.IsDBNull(mhOrd) ? "" : r.GetString(mhOrd),
+            r.IsDBNull(appOrd) ? 1 : r.GetInt64(appOrd)
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // Custom Client Applications & Reseller Accounts
+    // -----------------------------------------------------------------------
+
+    public List<CustomApp> GetCustomApps()
+    {
+        using var conn = OpenConnection();
+        using var cmd = CreateCommand(conn, "SELECT * FROM custom_apps ORDER BY is_default DESC, id ASC");
+        var list = new List<CustomApp>();
+        using var r = cmd.ExecuteReader();
+        while (r.Read()) list.Add(ReadCustomApp(r));
+        return list;
+    }
+
+    public CustomApp? GetCustomAppById(long id)
+    {
+        using var conn = OpenConnection();
+        using var cmd = CreateCommand(conn, "SELECT * FROM custom_apps WHERE id = @id LIMIT 1", ("@id", id));
+        using var r = cmd.ExecuteReader();
+        return r.Read() ? ReadCustomApp(r) : null;
+    }
+
+    public CustomApp? ResolveCustomApp(string? appName, string? ownerId)
+    {
+        string cleanName = (appName ?? "").Trim();
+        string cleanOwner = (ownerId ?? "").Trim();
+        if (string.IsNullOrEmpty(cleanName) || string.IsNullOrEmpty(cleanOwner)) return null;
+        using var conn = OpenConnection();
+        using var cmd = CreateCommand(conn,
+            "SELECT * FROM custom_apps WHERE app_name = @n AND owner_id = @o LIMIT 1",
+            ("@n", cleanName), ("@o", cleanOwner));
+        using var r = cmd.ExecuteReader();
+        return r.Read() ? ReadCustomApp(r) : null;
+    }
+
+    public CustomApp CreateCustomApp(string appName, string version, string discordWebhook)
+    {
+        using var conn = OpenConnection();
+        long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        string ownerId = SecurityHelper.GenerateShortId(10);
+        string appSecret = SecurityHelper.GenerateHexSecret(24);
+        string ver = string.IsNullOrWhiteSpace(version) ? "1.0" : version.Trim();
+        long id = ScalarLong(conn, @"
+            INSERT INTO custom_apps (app_name, owner_id, app_secret, version, maintenance_mode, maintenance_message, discord_webhook, is_default, created_at)
+            VALUES (@n, @o, @s, @v, 0, 'Application is under maintenance.', @dw, 0, @now)
+            RETURNING id",
+            ("@n", appName.Trim()), ("@o", ownerId), ("@s", appSecret),
+            ("@v", ver), ("@dw", (discordWebhook ?? "").Trim()), ("@now", now));
+        return GetCustomAppById(id)!;
+    }
+
+    public CustomApp? UpdateCustomApp(long id, UpdateAppRequest req)
+    {
+        var existing = GetCustomAppById(id);
+        if (existing is null) return null;
+        using var conn = OpenConnection();
+        string appName = string.IsNullOrWhiteSpace(req.AppName) ? existing.AppName : req.AppName.Trim();
+        string version = string.IsNullOrWhiteSpace(req.Version) ? existing.Version : req.Version.Trim();
+        bool maint = req.MaintenanceMode ?? existing.MaintenanceMode;
+        string maintMsg = req.MaintenanceMessage ?? existing.MaintenanceMessage;
+        string webhook = req.DiscordWebhook ?? existing.DiscordWebhook;
+
+        Execute(conn, @"
+            UPDATE custom_apps SET
+                app_name = @n, version = @v, maintenance_mode = @m, maintenance_message = @mm, discord_webhook = @dw
+            WHERE id = @id",
+            ("@n", appName), ("@v", version), ("@m", maint ? 1 : 0),
+            ("@mm", maintMsg.Trim()), ("@dw", webhook.Trim()), ("@id", id));
+
+        if (existing.IsDefault)
+        {
+            Execute(conn, @"
+                UPDATE app_settings SET app_name = @n, version = @v, maintenance_mode = @m, maintenance_message = @mm, discord_webhook = @dw WHERE id = 1",
+                ("@n", appName), ("@v", version), ("@m", maint ? 1 : 0),
+                ("@mm", maintMsg.Trim()), ("@dw", webhook.Trim()));
+            _cachedSettings = ReadSettingsFromDb(conn);
+        }
+        return GetCustomAppById(id);
+    }
+
+    public string? RegenerateCustomAppSecret(long id)
+    {
+        var existing = GetCustomAppById(id);
+        if (existing is null) return null;
+        using var conn = OpenConnection();
+        string newSecret = SecurityHelper.GenerateHexSecret(24);
+        Execute(conn, "UPDATE custom_apps SET app_secret = @s WHERE id = @id", ("@s", newSecret), ("@id", id));
+        if (existing.IsDefault)
+        {
+            Execute(conn, "UPDATE app_settings SET app_secret = @s WHERE id = 1", ("@s", newSecret));
+            _cachedSettings = ReadSettingsFromDb(conn);
+        }
+        return newSecret;
+    }
+
+    public bool DeleteCustomApp(long id)
+    {
+        var existing = GetCustomAppById(id);
+        if (existing is null || existing.IsDefault) return false;
+        using var conn = OpenConnection();
+        Execute(conn, "DELETE FROM auth_users WHERE app_id = @id", ("@id", id));
+        Execute(conn, "DELETE FROM license_keys WHERE app_id = @id", ("@id", id));
+        Execute(conn, "DELETE FROM hwid_entries WHERE app_id = @id", ("@id", id));
+        Execute(conn, "DELETE FROM auth_sessions WHERE app_id = @id", ("@id", id));
+        Execute(conn, "DELETE FROM resellers WHERE app_id = @id", ("@id", id));
+        return Execute(conn, "DELETE FROM custom_apps WHERE id = @id AND is_default = 0", ("@id", id)) > 0;
+    }
+
+    public List<ResellerAccount> GetResellers()
+    {
+        using var conn = OpenConnection();
+        using var cmd = CreateCommand(conn, @"
+            SELECT r.*, COALESCE(a.app_name, 'Default') AS app_name
+            FROM resellers r
+            LEFT JOIN custom_apps a ON a.id = r.app_id
+            ORDER BY r.id DESC");
+        var list = new List<ResellerAccount>();
+        using var r = cmd.ExecuteReader();
+        while (r.Read()) list.Add(ReadReseller(r));
+        return list;
+    }
+
+    public ResellerAccount? GetResellerById(long id)
+    {
+        using var conn = OpenConnection();
+        using var cmd = CreateCommand(conn, @"
+            SELECT r.*, COALESCE(a.app_name, 'Default') AS app_name
+            FROM resellers r
+            LEFT JOIN custom_apps a ON a.id = r.app_id
+            WHERE r.id = @id LIMIT 1", ("@id", id));
+        using var r = cmd.ExecuteReader();
+        return r.Read() ? ReadReseller(r) : null;
+    }
+
+    public ResellerAccount? GetResellerByUsername(string username)
+    {
+        if (string.IsNullOrWhiteSpace(username)) return null;
+        using var conn = OpenConnection();
+        using var cmd = CreateCommand(conn, @"
+            SELECT r.*, COALESCE(a.app_name, 'Default') AS app_name
+            FROM resellers r
+            LEFT JOIN custom_apps a ON a.id = r.app_id
+            WHERE LOWER(r.username) = LOWER(@u) LIMIT 1", ("@u", username.Trim()));
+        using var r = cmd.ExecuteReader();
+        return r.Read() ? ReadReseller(r) : null;
+    }
+
+    public ResellerAccount CreateReseller(string username, string password, long appId, string note)
+    {
+        using var conn = OpenConnection();
+        long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        long id = ScalarLong(conn, @"
+            INSERT INTO resellers (username, password_hash, app_id, banned, note, created_at)
+            VALUES (@u, @p, @app_id, 0, @note, @now)
+            RETURNING id",
+            ("@u", username.Trim()),
+            ("@p", SecurityHelper.HashPassword(password)),
+            ("@app_id", appId),
+            ("@note", (note ?? "").Trim()),
+            ("@now", now));
+        return GetResellerById(id)!;
+    }
+
+    public ResellerAccount? UpdateReseller(long id, UpdateResellerRequest req)
+    {
+        var existing = GetResellerById(id);
+        if (existing is null) return null;
+        using var conn = OpenConnection();
+        string passHash = string.IsNullOrWhiteSpace(req.Password)
+            ? existing.PasswordHash
+            : SecurityHelper.HashPassword(req.Password);
+        long appId = req.AppId ?? existing.AppId;
+        bool banned = req.Banned ?? existing.Banned;
+        string note = req.Note ?? existing.Note;
+        Execute(conn, @"
+            UPDATE resellers SET password_hash = @p, app_id = @app_id, banned = @b, note = @note WHERE id = @id",
+            ("@p", passHash), ("@app_id", appId), ("@b", banned ? 1 : 0), ("@note", note.Trim()), ("@id", id));
+        return GetResellerById(id);
+    }
+
+    public bool DeleteReseller(long id)
+    {
+        using var conn = OpenConnection();
+        return Execute(conn, "DELETE FROM resellers WHERE id = @id", ("@id", id)) > 0;
     }
 
     public void UpdateSessionManifestHash(string sessionId, string manifestHash)
@@ -1238,13 +1582,14 @@ public sealed class AuthRepository
         Execute(conn, "UPDATE auth_sessions SET revoked = 1 WHERE session_id = @sid", ("@sid", sessionId.Trim()));
     }
 
-    public void AddLog(string username, string action, bool success, string message, string ip, string hwid)
+    public void AddLog(string username, string action, bool success, string message, string ip, string hwid, long appId = 1)
     {
         using var conn = OpenConnection();
         long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
         Execute(conn, @"
-            INSERT INTO auth_logs (username, action, success, message, ip, hwid, created_at)
-            VALUES (@u, @a, @s, @m, @ip, @hwid, @now)",
+            INSERT INTO auth_logs (app_id, username, action, success, message, ip, hwid, created_at)
+            VALUES (@aid, @u, @a, @s, @m, @ip, @hwid, @now)",
+            ("@aid", appId),
             ("@u", username),
             ("@a", action),
             ("@s", success ? 1 : 0),
@@ -1255,12 +1600,19 @@ public sealed class AuthRepository
         );
     }
 
-    public List<AuthLog> GetLogs(int limit = 100)
+    public List<AuthLog> GetLogs(int limit = 100, long? appId = null)
     {
         using var conn = OpenConnection();
-        using var cmd = CreateCommand(conn, "SELECT * FROM auth_logs ORDER BY id DESC LIMIT @lim", ("@lim", Math.Clamp(limit, 1, 500)));
+        string sql = appId.HasValue
+            ? "SELECT * FROM auth_logs WHERE app_id = @aid ORDER BY id DESC LIMIT @lim"
+            : "SELECT * FROM auth_logs ORDER BY id DESC LIMIT @lim";
+        using var cmd = appId.HasValue
+            ? CreateCommand(conn, sql, ("@aid", appId.Value), ("@lim", Math.Clamp(limit, 1, 500)))
+            : CreateCommand(conn, sql, ("@lim", Math.Clamp(limit, 1, 500)));
         var list = new List<AuthLog>();
         using var r = cmd.ExecuteReader();
+        int appOrd = -1;
+        try { appOrd = r.GetOrdinal("app_id"); } catch { }
         while (r.Read())
         {
             list.Add(new AuthLog(
@@ -1271,7 +1623,8 @@ public sealed class AuthRepository
                 r.GetString(r.GetOrdinal("message")),
                 r.GetString(r.GetOrdinal("ip")),
                 r.GetString(r.GetOrdinal("hwid")),
-                r.GetInt64(r.GetOrdinal("created_at"))
+                r.GetInt64(r.GetOrdinal("created_at")),
+                appOrd >= 0 && !r.IsDBNull(appOrd) ? r.GetInt64(appOrd) : 1L
             ));
         }
         return list;
@@ -1283,10 +1636,42 @@ public sealed class AuthRepository
         Execute(conn, "DELETE FROM auth_logs");
     }
 
+    private static CustomApp ReadCustomApp(DbDataReader r)
+    {
+        return new CustomApp(
+            r.GetInt64(r.GetOrdinal("id")),
+            r.GetString(r.GetOrdinal("app_name")),
+            r.GetString(r.GetOrdinal("owner_id")),
+            r.GetString(r.GetOrdinal("app_secret")),
+            r.GetString(r.GetOrdinal("version")),
+            r.GetInt32(r.GetOrdinal("maintenance_mode")) == 1,
+            r.GetString(r.GetOrdinal("maintenance_message")),
+            r.GetString(r.GetOrdinal("discord_webhook")),
+            r.GetInt32(r.GetOrdinal("is_default")) == 1,
+            r.GetInt64(r.GetOrdinal("created_at"))
+        );
+    }
+
+    private static ResellerAccount ReadReseller(DbDataReader r)
+    {
+        int appNameOrd = r.GetOrdinal("app_name");
+        return new ResellerAccount(
+            r.GetInt64(r.GetOrdinal("id")),
+            r.GetString(r.GetOrdinal("username")),
+            r.GetString(r.GetOrdinal("password_hash")),
+            r.GetInt64(r.GetOrdinal("app_id")),
+            r.IsDBNull(appNameOrd) ? "" : r.GetString(appNameOrd),
+            r.GetInt32(r.GetOrdinal("banned")) == 1,
+            r.GetString(r.GetOrdinal("note")),
+            r.GetInt64(r.GetOrdinal("created_at"))
+        );
+    }
+
     private static AuthUser ReadUser(DbDataReader r)
     {
         int expOrd = r.GetOrdinal("expires_at");
         int lastOrd = r.GetOrdinal("last_login_at");
+        int appOrd = r.GetOrdinal("app_id");
         return new AuthUser(
             r.GetInt64(r.GetOrdinal("id")),
             r.GetString(r.GetOrdinal("username")),
@@ -1300,7 +1685,8 @@ public sealed class AuthRepository
             r.GetString(r.GetOrdinal("note")),
             r.IsDBNull(lastOrd) ? null : r.GetInt64(lastOrd),
             r.GetString(r.GetOrdinal("last_ip")),
-            r.GetInt64(r.GetOrdinal("created_at"))
+            r.GetInt64(r.GetOrdinal("created_at")),
+            r.IsDBNull(appOrd) ? 1 : r.GetInt64(appOrd)
         );
     }
 
@@ -1308,6 +1694,7 @@ public sealed class AuthRepository
     {
         int usedAtOrd = r.GetOrdinal("used_at");
         int expOrd = r.GetOrdinal("expires_at");
+        int appOrd = r.GetOrdinal("app_id");
         return new LicenseKey(
             r.GetInt64(r.GetOrdinal("id")),
             r.GetString(r.GetOrdinal("license_key")),
@@ -1321,7 +1708,8 @@ public sealed class AuthRepository
             r.IsDBNull(expOrd) ? null : r.GetInt64(expOrd),
             r.GetInt32(r.GetOrdinal("banned")) == 1,
             r.GetString(r.GetOrdinal("note")),
-            r.GetInt64(r.GetOrdinal("created_at"))
+            r.GetInt64(r.GetOrdinal("created_at")),
+            r.IsDBNull(appOrd) ? 1 : r.GetInt64(appOrd)
         );
     }
 
@@ -1331,6 +1719,7 @@ public sealed class AuthRepository
         int lastOrd = r.GetOrdinal("last_login_at");
         int hpOrd = r.GetOrdinal("hw_proof");
         int sbOrd = r.GetOrdinal("shadow_banned");
+        int appOrd = r.GetOrdinal("app_id");
         return new HwidEntry(
             r.GetInt64(r.GetOrdinal("id")),
             r.GetString(r.GetOrdinal("hwid")),
@@ -1343,7 +1732,8 @@ public sealed class AuthRepository
             r.GetString(r.GetOrdinal("last_ip")),
             r.GetInt64(r.GetOrdinal("created_at")),
             r.IsDBNull(hpOrd) ? "" : r.GetString(hpOrd),
-            r.GetInt32(sbOrd) == 1
+            r.GetInt32(sbOrd) == 1,
+            r.IsDBNull(appOrd) ? 1 : r.GetInt64(appOrd)
         );
     }
 

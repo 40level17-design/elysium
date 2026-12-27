@@ -64,9 +64,14 @@ public static class SecurityHelper
     }
 
     public static string CreateAdminToken(string username, string secret, TimeSpan lifetime)
+        => CreateScopedToken(username, "admin", 0, secret, lifetime);
+
+    public static string CreateScopedToken(string username, string role, long appId, string secret, TimeSpan lifetime)
     {
         var payload = JsonSerializer.Serialize(new AdminTokenPayload(
             username,
+            role,
+            appId,
             DateTimeOffset.UtcNow.Add(lifetime).ToUnixTimeSeconds()
         ));
         string payloadB64 = Base64UrlEncode(Encoding.UTF8.GetBytes(payload));
@@ -75,6 +80,12 @@ public static class SecurityHelper
     }
 
     public static string? ValidateAdminToken(string? token, string secret)
+    {
+        var actor = ValidateScopedToken(token, secret);
+        return actor is { Role: "admin" } ? actor.Value.Subject : null;
+    }
+
+    public static (string Subject, string Role, long AppId)? ValidateScopedToken(string? token, string secret)
     {
         if (string.IsNullOrWhiteSpace(token)) return null;
         string[] parts = token.Split('.', 2);
@@ -87,7 +98,8 @@ public static class SecurityHelper
             string json = Encoding.UTF8.GetString(Base64UrlDecode(parts[0]));
             var payload = JsonSerializer.Deserialize<AdminTokenPayload>(json);
             if (payload is null || payload.Exp < DateTimeOffset.UtcNow.ToUnixTimeSeconds()) return null;
-            return payload.Sub;
+            string role = string.IsNullOrWhiteSpace(payload.Role) ? "admin" : payload.Role;
+            return (payload.Sub, role, payload.AppId);
         }
         catch
         {
@@ -115,5 +127,5 @@ public static class SecurityHelper
         return Convert.FromBase64String(padded);
     }
 
-    private sealed record AdminTokenPayload(string Sub, long Exp);
+    private sealed record AdminTokenPayload(string Sub, string? Role, long AppId, long Exp);
 }

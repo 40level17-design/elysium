@@ -1,5 +1,10 @@
 const state = {
   tab: 'overview',
+  role: 'admin',
+  assignedAppId: 0,
+  activeAppId: 1,
+  apps: [],
+  resellers: [],
   users: [],
   userFilter: 'all',
   keys: [],
@@ -112,6 +117,49 @@ function stopPolling() {
   }
 }
 
+function applyRoleVisibility() {
+  const isAdmin = state.role === 'admin';
+  document.querySelectorAll('.admin-only').forEach(el => {
+    el.classList.toggle('hidden', !isAdmin);
+  });
+  document.querySelectorAll('.reseller-only').forEach(el => {
+    el.classList.toggle('hidden', isAdmin);
+  });
+  const roleLabel = $('actor-role-label');
+  if (roleLabel) {
+    if (isAdmin) {
+      roleLabel.textContent = 'Administrator';
+    } else {
+      const myApp = state.apps.find(a => a.id === state.assignedAppId);
+      roleLabel.textContent = myApp ? `Reseller · ${myApp.appName}` : 'Reseller';
+    }
+  }
+}
+
+function syncAppSelectors() {
+  const isAdmin = state.role === 'admin';
+  const apps = state.apps || [];
+  if (!apps.length) return;
+  if (!isAdmin && state.assignedAppId > 0) {
+    state.activeAppId = state.assignedAppId;
+  } else if (!apps.some(a => a.id === state.activeAppId)) {
+    state.activeAppId = apps[0].id;
+  }
+
+  ['users-app-select', 'keys-app-select', 'hwids-app-select', 'logs-app-select'].forEach(selId => {
+    const sel = $(selId);
+    if (!sel) return;
+    sel.innerHTML = apps.map(a => `<option value="${a.id}">${escapeHtml(a.appName)}</option>`).join('');
+    sel.value = String(state.activeAppId);
+    sel.disabled = !isAdmin;
+  });
+
+  const active = apps.find(a => a.id === state.activeAppId) || apps[0];
+  if (active && $('app-name-crumb')) {
+    $('app-name-crumb').textContent = active.appName;
+  }
+}
+
 async function boot() {
   try {
     const me = await fetch('/api/admin/me', { headers: getAuthHeaders() });
@@ -122,6 +170,10 @@ async function boot() {
       return;
     }
     const info = await me.json();
+    state.role = info.role || 'admin';
+    state.assignedAppId = info.assignedAppId || 0;
+    if (state.role !== 'admin' && state.assignedAppId > 0)
+      state.activeAppId = state.assignedAppId;
     $('admin-name-label').textContent = info.username;
     $('admin-avatar').textContent = (info.username || 'A')[0].toUpperCase();
     $('db-badge').textContent = info.provider;
@@ -192,7 +244,8 @@ $('quick-hwid-form').addEventListener('submit', async (e) => {
         hwid,
         role: 'client',
         durationDays: days,
-        note
+        note,
+        appId: state.activeAppId
       })
     });
     $('qh-hwid').value = '';
@@ -218,7 +271,8 @@ $('quick-issue-form').addEventListener('submit', async (e) => {
         role: 'client',
         durationDays: days,
         hwidLock: state.app ? state.app.hwidLockDefault : true,
-        note
+        note,
+        appId: state.activeAppId
       })
     });
     const key = created[0]?.key || '';
@@ -237,6 +291,9 @@ $('quick-issue-form').addEventListener('submit', async (e) => {
 
 // Navigation
 async function switchTab(tab) {
+  if (state.role !== 'admin' && ['custom-clients', 'blocked-hwids', 'settings'].includes(tab)) {
+    tab = 'overview';
+  }
   state.tab = tab;
   closeDrawer();
   document.querySelectorAll('.nav-item').forEach(btn => btn.classList.toggle('active', btn.dataset.tab === tab));
@@ -245,6 +302,7 @@ async function switchTab(tab) {
   document.querySelectorAll('.tab-panel').forEach(p => p.classList.toggle('active', p.id === `tab-${tab}`));
 
   if (tab === 'overview') await loadOverview();
+  if (tab === 'custom-clients') await loadCustomClients();
   if (tab === 'users') await loadUsers();
   if (tab === 'keys') await loadKeys();
   if (tab === 'hwids') await loadHwids();
@@ -337,14 +395,22 @@ function getCurlSnippet() {
 
 // Overview & Settings Hydration
 async function loadOverview() {
-  const data = await api('/api/admin/overview');
+  const qApp = state.role === 'admin' ? '' : `?appId=${state.assignedAppId}`;
+  const data = await api(`/api/admin/overview${qApp}`);
+  state.role = data.role || state.role || 'admin';
+  state.assignedAppId = data.assignedAppId ?? state.assignedAppId;
+  state.apps = data.apps || [];
   state.app = data.app;
+  applyRoleVisibility();
+  syncAppSelectors();
 
   $('db-badge').textContent = data.provider;
   $('app-ver-badge').textContent = `v${data.app.version}`;
-  $('app-name-crumb').textContent = data.app.appName;
   $('admin-name-label').textContent = data.app.adminUsername;
   $('admin-avatar').textContent = (data.app.adminUsername || 'A')[0].toUpperCase();
+  if ($('nav-apps-count')) $('nav-apps-count').textContent = state.apps.length;
+  if ($('ov-apps-num')) $('ov-apps-num').textContent = state.apps.length;
+  if ($('ov-blocked-num')) $('ov-blocked-num').textContent = data.stats.blockedHwids ?? 0;
 
   const statusPill = $('server-status-pill');
   if (data.app.maintenanceMode) {
@@ -458,8 +524,9 @@ $('copy-curl-btn').addEventListener('click', () => {
 
 // Users
 async function loadUsers() {
+  syncAppSelectors();
   const q = encodeURIComponent($('users-search').value.trim());
-  state.users = await api(`/api/admin/users?search=${q}`);
+  state.users = await api(`/api/admin/users?search=${q}&appId=${state.activeAppId}`);
   $('nav-users-count').textContent = state.users.length;
   renderUsers();
 }
@@ -615,7 +682,11 @@ function bindPresets(containerId, inputId) {
 
 function openCreateUserModal() {
   const defaultLock = state.app ? state.app.hwidLockDefault : true;
-  openModal('Create User', `
+  const activeAppObj = state.apps.find(a => a.id === state.activeAppId);
+  const roleOptions = state.role === 'admin'
+    ? `<option value="client">Client (Safe Only)</option><option value="admin">Admin (Safe + Private)</option>`
+    : `<option value="client">Client (Safe Only)</option>`;
+  openModal(`Create User${activeAppObj ? ` — ${activeAppObj.appName}` : ''}`, `
     <form id="create-user-form" class="stack">
       <div class="field">
         <label>Username</label>
@@ -630,10 +701,7 @@ function openCreateUserModal() {
       </div>
       <div class="field">
         <label>Role</label>
-        <select id="cu-role">
-          <option value="client">Client (Safe Only)</option>
-          <option value="admin">Admin (Safe + Private)</option>
-        </select>
+        <select id="cu-role">${roleOptions}</select>
       </div>
       <div class="field">
         <label>Duration (Days, 0 = Lifetime)</label>
@@ -677,7 +745,8 @@ function openCreateUserModal() {
           durationDays: parseInt($('cu-duration').value || '0', 10),
           hwidLock: $('cu-hwid').checked,
           hwid: $('cu-hwid-val').value.trim() || null,
-          note: $('cu-note').value.trim()
+          note: $('cu-note').value.trim(),
+          appId: state.activeAppId
         })
       });
       closeModal();
@@ -707,7 +776,7 @@ window.openEditUser = (id) => {
           <label>Role</label>
           <select id="eu-role">
             <option value="client" ${u.role === 'client' ? 'selected' : ''}>Client (Safe Only)</option>
-            <option value="admin" ${u.role === 'admin' ? 'selected' : ''}>Admin (Safe + Private)</option>
+            ${state.role === 'admin' || u.role === 'admin' ? `<option value="admin" ${u.role === 'admin' ? 'selected' : ''}>Admin (Safe + Private)</option>` : ''}
           </select>
         </div>
         <div class="field">
@@ -809,9 +878,11 @@ $('quick-create-user').addEventListener('click', openCreateUserModal);
 
 // Keys
 async function loadKeys() {
+  syncAppSelectors();
   const q = encodeURIComponent($('keys-search').value.trim());
-  state.keys = await api(`/api/admin/keys?search=${q}`);
-  $('nav-keys-count').textContent = state.keys.filter(k => !k.used && !k.banned).length;
+  state.keys = await api(`/api/admin/keys?search=${q}&appId=${state.activeAppId}`);
+  const unused = state.keys.filter(k => !k.used && !k.banned).length;
+  $('nav-keys-count').textContent = unused;
   renderKeys();
 }
 
@@ -894,7 +965,11 @@ $('export-keys-btn').addEventListener('click', () => {
 
 function openGenerateKeysModal() {
   const defaultLock = state.app ? state.app.hwidLockDefault : true;
-  openModal('Generate License Keys', `
+  const activeAppObj = state.apps.find(a => a.id === state.activeAppId);
+  const roleOptions = state.role === 'admin'
+    ? `<option value="client">Client (Safe Only)</option><option value="admin">Admin (Safe + Private)</option>`
+    : `<option value="client">Client (Safe Only)</option>`;
+  openModal(`Generate License Keys${activeAppObj ? ` — ${activeAppObj.appName}` : ''}`, `
     <form id="gen-keys-form" class="stack">
       <div class="grid-2">
         <div class="field">
@@ -908,10 +983,7 @@ function openGenerateKeysModal() {
       </div>
       <div class="field">
         <label>Role</label>
-        <select id="gk-role">
-          <option value="client">Client (Safe Only)</option>
-          <option value="admin">Admin (Safe + Private)</option>
-        </select>
+        <select id="gk-role">${roleOptions}</select>
       </div>
       <div class="field">
         <label>Duration (Days, 0 = Lifetime)</label>
@@ -954,7 +1026,8 @@ function openGenerateKeysModal() {
           durationDays: parseInt($('gk-duration').value || '0', 10),
           hwidLock: $('gk-hwid').checked,
           hwid: $('gk-hwid-val').value.trim() || null,
-          note: $('gk-note').value.trim()
+          note: $('gk-note').value.trim(),
+          appId: state.activeAppId
         })
       });
       const text = created.map(k => k.key).join('\n');
@@ -1045,8 +1118,9 @@ $('hwid-pol-whitelist').addEventListener('change', saveHwidPolicyFromTab);
 $('hwid-pol-autodel').addEventListener('change', saveHwidPolicyFromTab);
 
 async function loadHwids() {
+  syncAppSelectors();
   const q = encodeURIComponent($('hwids-search').value.trim());
-  state.hwids = await api(`/api/admin/hwids?search=${q}`);
+  state.hwids = await api(`/api/admin/hwids?search=${q}&appId=${state.activeAppId}`);
   const now = Math.floor(Date.now() / 1000);
   const activeCount = state.hwids.filter(h => !h.banned && (!h.expiresAt || h.expiresAt > now)).length;
   if ($('nav-hwids-count')) $('nav-hwids-count').textContent = activeCount;
@@ -1174,7 +1248,7 @@ window.unblockHwid = async (id, append) => {
   });
   if (!ok) return;
   try {
-    await api(`/api/admin/blocked-hwids/${id}/unblock?append=${append}`, { method: 'POST' });
+    await api(`/api/admin/blocked-hwids/${id}/unblock?append=${append}&appId=${state.activeAppId || 1}`, { method: 'POST' });
     toast(append ? 'HWID unblocked and appended (30d)' : 'HWID unblocked');
     await loadBlockedHwids();
     await loadOverview();
@@ -1187,7 +1261,11 @@ $('blocked-search').addEventListener('input', loadBlockedHwids);
 $('refresh-blocked-btn').addEventListener('click', loadBlockedHwids);
 
 function openAddHwidModal() {
-  openModal('Add Allowed HWID', `
+  const activeAppObj = state.apps.find(a => a.id === state.activeAppId);
+  const roleOptions = state.role === 'admin'
+    ? `<option value="client">Client (Safe Only)</option><option value="admin">Admin (Safe + Private)</option>`
+    : `<option value="client">Client (Safe Only)</option>`;
+  openModal(`Add Allowed HWID${activeAppObj ? ` — ${activeAppObj.appName}` : ''}`, `
     <form id="add-hwid-form" class="stack">
       <div class="field">
         <label>PC Hardware ID (HWID)</label>
@@ -1195,10 +1273,7 @@ function openAddHwidModal() {
       </div>
       <div class="field">
         <label>Role</label>
-        <select id="ah-role">
-          <option value="client">Client (Safe Only)</option>
-          <option value="admin">Admin (Safe + Private)</option>
-        </select>
+        <select id="ah-role">${roleOptions}</select>
       </div>
       <div class="field">
         <label>Duration (Days, 0 = Lifetime)</label>
@@ -1230,7 +1305,8 @@ function openAddHwidModal() {
           hwid: $('ah-hwid').value.trim(),
           role: $('ah-role').value,
           durationDays: parseInt($('ah-duration').value || '0', 10),
-          note: $('ah-note').value.trim()
+          note: $('ah-note').value.trim(),
+          appId: state.activeAppId
         })
       });
       closeModal();
@@ -1257,7 +1333,7 @@ window.openEditHwid = (id) => {
           <label>Role</label>
           <select id="eh-role">
             <option value="client" ${h.role === 'client' ? 'selected' : ''}>Client (Safe Only)</option>
-            <option value="admin" ${h.role === 'admin' ? 'selected' : ''}>Admin (Safe + Private)</option>
+            ${state.role === 'admin' || h.role === 'admin' ? `<option value="admin" ${h.role === 'admin' ? 'selected' : ''}>Admin (Safe + Private)</option>` : ''}
           </select>
         </div>
         <div class="field">
@@ -1281,10 +1357,10 @@ window.openEditHwid = (id) => {
         <input id="eh-reset-device" type="checkbox" />
         <span>Reset bound TPM 2.0 device key</span>
       </label>
-      <label class="check-row">
+      ${state.role === 'admin' ? `<label class="check-row">
         <input id="eh-shadow-ban" type="checkbox" ${h.shadowBanned ? 'checked' : ''} />
         <span>Shadow-Ban (silently return decoy keys instead of explicit ban)</span>
-      </label>
+      </label>` : ''}
       <button type="submit" class="btn btn-primary btn-full">Save Changes</button>
     </form>
   `);
@@ -1302,7 +1378,7 @@ window.openEditHwid = (id) => {
           makeLifetime: $('eh-lifetime').checked,
           resetProof: $('eh-reset-proof').checked,
           resetDevice: $('eh-reset-device').checked,
-          shadowBanned: $('eh-shadow-ban').checked,
+          shadowBanned: $('eh-shadow-ban') ? $('eh-shadow-ban').checked : undefined,
           note: $('eh-note').value
         })
       });
@@ -1354,9 +1430,12 @@ $('quick-add-hwid').addEventListener('click', openAddHwidModal);
 
 // Logs & Security Intel
 async function loadLogs() {
-  state.logs = await api('/api/admin/logs?limit=150');
+  syncAppSelectors();
+  state.logs = await api(`/api/admin/logs?limit=150&appId=${state.activeAppId}`);
   renderLogs();
-  await Promise.all([loadWatermarks(), loadTamperEvents()]);
+  if (state.role === 'admin') {
+    await Promise.all([loadWatermarks(), loadTamperEvents()]);
+  }
 }
 
 async function loadWatermarks() {
@@ -1517,6 +1596,353 @@ $('admin-pass-form').addEventListener('submit', async (e) => {
   } catch (err) {
     toast(err.message, 'err');
   }
+});
+
+// Custom Clients (Applications + Resellers)
+async function loadCustomClients() {
+  const [apps, resellers] = await Promise.all([
+    api('/api/admin/apps'),
+    api('/api/admin/resellers')
+  ]);
+  state.apps = apps;
+  state.resellers = resellers;
+  if ($('nav-apps-count')) $('nav-apps-count').textContent = apps.length;
+  syncAppSelectors();
+  renderApps();
+  renderResellers();
+}
+
+function renderApps() {
+  const tbody = $('apps-tbody');
+  if (!tbody) return;
+  if (!state.apps.length) {
+    tbody.innerHTML = `<tr class="empty-row"><td colspan="7"><div class="empty-state"><div class="empty-title">No Applications</div><div class="empty-sub">Create a custom client application to isolate users, keys, and resellers.</div></div></td></tr>`;
+    return;
+  }
+  tbody.innerHTML = state.apps.map(a => `
+    <tr>
+      <td data-label="Application">
+        <div>
+          <strong>${escapeHtml(a.appName)}</strong>
+          ${a.isDefault ? `<span class="tag tag-blue" style="margin-left:6px;">Default</span>` : ''}
+        </div>
+      </td>
+      <td data-label="Owner ID"><code>${escapeHtml(a.ownerId)}</code> <button class="mini-btn" onclick="copyText('${escapeHtml(a.ownerId)}')">Copy</button></td>
+      <td data-label="App Secret"><code class="truncate">${escapeHtml((a.appSecret || '').slice(0, 8))}••••${escapeHtml((a.appSecret || '').slice(-4))}</code> <button class="mini-btn" onclick="copyText('${escapeHtml(a.appSecret)}')">Copy</button></td>
+      <td data-label="Version"><code>v${escapeHtml(a.version)}</code></td>
+      <td data-label="Status"><span class="tag ${a.maintenanceMode ? 'tag-amber' : 'tag-green'}">${a.maintenanceMode ? 'Maintenance' : 'Active'}</span></td>
+      <td data-label="Counts" class="muted text-xs">${a.totalUsers ?? 0} Users · ${a.unusedKeys ?? 0}/${a.totalKeys ?? 0} Keys · ${a.activeHwids ?? 0} HWIDs</td>
+      <td data-label="Actions">
+        <div class="row-actions">
+          <button class="btn btn-primary btn-xs" onclick="openAppWorkspace(${a.id})">Open App</button>
+          <button class="btn btn-secondary btn-xs" onclick="openAppCredsModal(${a.id})">Config</button>
+          <button class="btn btn-secondary btn-xs" onclick="openEditAppModal(${a.id})">Edit</button>
+          ${a.isDefault ? '' : `<button class="btn btn-danger btn-xs" onclick="deleteCustomApp(${a.id}, '${escapeHtml(a.appName)}')">Del</button>`}
+        </div>
+      </td>
+    </tr>
+  `).join('');
+}
+
+function renderResellers() {
+  const tbody = $('resellers-tbody');
+  if (!tbody) return;
+  if (!state.resellers.length) {
+    tbody.innerHTML = `<tr class="empty-row"><td colspan="6"><div class="empty-state"><div class="empty-title">No Resellers Yet</div><div class="empty-sub">Create a reseller account assigned to any Custom Client application.</div></div></td></tr>`;
+    return;
+  }
+  tbody.innerHTML = state.resellers.map(r => `
+    <tr>
+      <td data-label="Reseller"><strong>${escapeHtml(r.username)}</strong></td>
+      <td data-label="Application"><span class="tag tag-blue">${escapeHtml(r.appName || `App #${r.appId}`)}</span></td>
+      <td data-label="Status"><span class="tag ${r.banned ? 'tag-red' : 'tag-green'}">${r.banned ? 'Banned' : 'Active'}</span></td>
+      <td data-label="Note" class="muted text-xs">${escapeHtml(r.note || '-')}</td>
+      <td data-label="Created" class="muted text-xs">${fmtDate(r.createdAt)}</td>
+      <td data-label="Actions">
+        <div class="row-actions">
+          <button class="btn btn-secondary btn-xs" onclick="openEditResellerModal(${r.id})">Edit</button>
+          <button class="btn ${r.banned ? 'btn-secondary' : 'btn-danger'} btn-xs" onclick="toggleBanReseller(${r.id}, ${!r.banned})">${r.banned ? 'Unban' : 'Ban'}</button>
+          <button class="btn btn-danger btn-xs" onclick="deleteReseller(${r.id}, '${escapeHtml(r.username)}')">Del</button>
+        </div>
+      </td>
+    </tr>
+  `).join('');
+}
+
+window.openAppWorkspace = async (appId) => {
+  state.activeAppId = appId;
+  syncAppSelectors();
+  await switchTab('users');
+};
+
+window.openAppCredsModal = (id) => {
+  const a = state.apps.find(x => x.id === id);
+  if (!a) return;
+  const csharp = `public static api KeyAuthApp = new api(\n    name: "${a.appName}",\n    ownerid: "${a.ownerId}",\n    version: "${a.version}",\n    endpoint: "${window.location.origin}/api/v1"\n);`;
+  openModal(`Application Config — ${a.appName}`, `
+    <div class="stack">
+      <div class="kv-list">
+        <div class="kv-row"><span class="kv-k">Endpoint</span><div class="kv-v"><code>${escapeHtml(window.location.origin)}/api/v1</code></div></div>
+        <div class="kv-row"><span class="kv-k">App Name</span><div class="kv-v"><code>${escapeHtml(a.appName)}</code> <button class="mini-btn" onclick="copyText('${escapeHtml(a.appName)}')">Copy</button></div></div>
+        <div class="kv-row"><span class="kv-k">Owner ID</span><div class="kv-v"><code>${escapeHtml(a.ownerId)}</code> <button class="mini-btn" onclick="copyText('${escapeHtml(a.ownerId)}')">Copy</button></div></div>
+        <div class="kv-row"><span class="kv-k">App Secret</span><div class="kv-v"><code class="truncate">${escapeHtml(a.appSecret)}</code> <button class="mini-btn" onclick="copyText('${escapeHtml(a.appSecret)}')">Copy</button></div></div>
+      </div>
+      <div class="field">
+        <label>C# Client Snippet</label>
+        <textarea rows="6" readonly style="font-family:'JetBrains Mono',monospace;font-size:12px;">${escapeHtml(csharp)}</textarea>
+      </div>
+      <div class="btn-group">
+        <button type="button" class="btn btn-primary btn-sm" onclick="copyText(${JSON.stringify(csharp)})">Copy C# Config</button>
+        <button type="button" class="btn btn-danger btn-sm" onclick="rotateCustomAppSecret(${a.id})">Rotate Secret</button>
+      </div>
+    </div>
+  `);
+};
+
+window.rotateCustomAppSecret = async (id) => {
+  try {
+    await api(`/api/admin/apps/${id}/regenerate-secret`, { method: 'POST' });
+    toast('Application secret rotated');
+    closeModal();
+    await loadCustomClients();
+  } catch (err) { toast(err.message, 'err'); }
+};
+
+window.openEditAppModal = (id) => {
+  const a = state.apps.find(x => x.id === id);
+  if (!a) return;
+  openModal(`Edit Application — ${a.appName}`, `
+    <form id="edit-app-form" class="stack">
+      <div class="grid-2">
+        <div class="field">
+          <label>Application Name</label>
+          <input id="ea-name" type="text" value="${escapeHtml(a.appName)}" required />
+        </div>
+        <div class="field">
+          <label>Version</label>
+          <input id="ea-ver" type="text" value="${escapeHtml(a.version)}" required />
+        </div>
+      </div>
+      <div class="field">
+        <label>Discord Webhook (Optional)</label>
+        <input id="ea-webhook" type="url" value="${escapeHtml(a.discordWebhook || '')}" placeholder="https://discord.com/api/webhooks/..." />
+      </div>
+      <div class="field">
+        <label>Maintenance Notice</label>
+        <input id="ea-maint-msg" type="text" value="${escapeHtml(a.maintenanceMessage || '')}" />
+      </div>
+      <label class="check-row">
+        <input id="ea-maint" type="checkbox" ${a.maintenanceMode ? 'checked' : ''} />
+        <span>Enable Maintenance Mode for this application</span>
+      </label>
+      <button type="submit" class="btn btn-primary btn-full">Save Application</button>
+    </form>
+  `);
+  $('edit-app-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    try {
+      await api(`/api/admin/apps/${id}`, {
+        method: 'PUT',
+        body: JSON.stringify({
+          appName: $('ea-name').value.trim(),
+          version: $('ea-ver').value.trim(),
+          discordWebhook: $('ea-webhook').value.trim(),
+          maintenanceMessage: $('ea-maint-msg').value.trim(),
+          maintenanceMode: $('ea-maint').checked
+        })
+      });
+      closeModal();
+      toast('Application updated');
+      await loadCustomClients();
+    } catch (err) { toast(err.message, 'err'); }
+  });
+};
+
+window.deleteCustomApp = async (id, name) => {
+  const ok = await confirmDialog({
+    title: 'Delete Application',
+    warning: 'All users, license keys, HWIDs, and resellers inside this application will be deleted permanently.',
+    message: `Delete application "${name}"?`,
+    confirmText: 'Delete Application',
+    danger: true
+  });
+  if (!ok) return;
+  try {
+    await api(`/api/admin/apps/${id}`, { method: 'DELETE' });
+    if (state.activeAppId === id) state.activeAppId = state.apps[0]?.id || 1;
+    toast('Application deleted');
+    await loadCustomClients();
+  } catch (err) { toast(err.message, 'err'); }
+};
+
+function openCreateAppModal() {
+  openModal('Create Custom Application', `
+    <form id="create-app-form" class="stack">
+      <div class="field">
+        <label>Application Name</label>
+        <input id="ca-name" type="text" required placeholder="e.g. ElysiumVIP" />
+      </div>
+      <div class="field">
+        <label>Client Version</label>
+        <input id="ca-ver" type="text" value="1.0" required />
+      </div>
+      <div class="field">
+        <label>Discord Webhook (Optional)</label>
+        <input id="ca-webhook" type="url" placeholder="Uses global webhook if blank" />
+      </div>
+      <button type="submit" class="btn btn-primary btn-full">Create Application</button>
+    </form>
+  `);
+  $('create-app-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    try {
+      const created = await api('/api/admin/apps', {
+        method: 'POST',
+        body: JSON.stringify({
+          appName: $('ca-name').value.trim(),
+          version: $('ca-ver').value.trim(),
+          discordWebhook: $('ca-webhook').value.trim()
+        })
+      });
+      closeModal();
+      state.activeAppId = created.id;
+      toast(`Created application: ${created.appName}`);
+      await loadCustomClients();
+    } catch (err) { toast(err.message, 'err'); }
+  });
+}
+
+function openCreateResellerModal() {
+  if (!state.apps.length) { toast('Create an application first', 'err'); return; }
+  const appOpts = state.apps.map(a => `<option value="${a.id}">${escapeHtml(a.appName)}</option>`).join('');
+  openModal('Create Reseller Account', `
+    <form id="create-reseller-form" class="stack">
+      <div class="field">
+        <label>Reseller Username</label>
+        <input id="cr-user" type="text" required placeholder="e.g. reseller_john" />
+      </div>
+      <div class="field">
+        <div class="field-top">
+          <label>Password</label>
+          <button type="button" id="cr-gen-pass" class="mini-btn">Generate</button>
+        </div>
+        <input id="cr-pass" type="text" required placeholder="Min 4 characters" />
+      </div>
+      <div class="field">
+        <label>Assign Application</label>
+        <select id="cr-app">${appOpts}</select>
+      </div>
+      <div class="field">
+        <label>Note (Optional)</label>
+        <input id="cr-note" type="text" placeholder="Reseller contact / plan" />
+      </div>
+      <button type="submit" class="btn btn-primary btn-full">Create Reseller</button>
+    </form>
+  `);
+  $('cr-gen-pass').addEventListener('click', () => { $('cr-pass').value = randomPassword(10); });
+  $('create-reseller-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    try {
+      await api('/api/admin/resellers', {
+        method: 'POST',
+        body: JSON.stringify({
+          username: $('cr-user').value.trim(),
+          password: $('cr-pass').value,
+          appId: parseInt($('cr-app').value, 10),
+          note: $('cr-note').value.trim()
+        })
+      });
+      closeModal();
+      toast('Reseller account created');
+      await loadCustomClients();
+    } catch (err) { toast(err.message, 'err'); }
+  });
+}
+
+window.openEditResellerModal = (id) => {
+  const r = state.resellers.find(x => x.id === id);
+  if (!r) return;
+  const appOpts = state.apps.map(a => `<option value="${a.id}" ${a.id === r.appId ? 'selected' : ''}>${escapeHtml(a.appName)}</option>`).join('');
+  openModal(`Edit Reseller — ${r.username}`, `
+    <form id="edit-reseller-form" class="stack">
+      <div class="field">
+        <div class="field-top">
+          <label>New Password (Optional)</label>
+          <button type="button" id="er-gen-pass" class="mini-btn">Generate</button>
+        </div>
+        <input id="er-pass" type="text" placeholder="Leave blank to keep current" />
+      </div>
+      <div class="field">
+        <label>Assigned Application</label>
+        <select id="er-app">${appOpts}</select>
+      </div>
+      <div class="field">
+        <label>Note</label>
+        <input id="er-note" type="text" value="${escapeHtml(r.note || '')}" />
+      </div>
+      <button type="submit" class="btn btn-primary btn-full">Save Changes</button>
+    </form>
+  `);
+  $('er-gen-pass').addEventListener('click', () => { $('er-pass').value = randomPassword(10); });
+  $('edit-reseller-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    try {
+      await api(`/api/admin/resellers/${id}`, {
+        method: 'PUT',
+        body: JSON.stringify({
+          password: $('er-pass').value || null,
+          appId: parseInt($('er-app').value, 10),
+          note: $('er-note').value.trim()
+        })
+      });
+      closeModal();
+      toast('Reseller updated');
+      await loadCustomClients();
+    } catch (err) { toast(err.message, 'err'); }
+  });
+};
+
+window.toggleBanReseller = async (id, banned) => {
+  try {
+    await api(`/api/admin/resellers/${id}`, {
+      method: 'PUT',
+      body: JSON.stringify({ banned })
+    });
+    toast(banned ? 'Reseller banned' : 'Reseller unbanned');
+    await loadCustomClients();
+  } catch (err) { toast(err.message, 'err'); }
+};
+
+window.deleteReseller = async (id, name) => {
+  const ok = await confirmDialog({
+    title: 'Delete Reseller',
+    warning: 'This reseller will immediately lose dashboard access.',
+    message: `Remove reseller "${name}"?`,
+    confirmText: 'Delete Reseller',
+    danger: true
+  });
+  if (!ok) return;
+  try {
+    await api(`/api/admin/resellers/${id}`, { method: 'DELETE' });
+    toast('Reseller deleted');
+    await loadCustomClients();
+  } catch (err) { toast(err.message, 'err'); }
+};
+
+$('btn-new-app')?.addEventListener('click', openCreateAppModal);
+$('btn-new-reseller')?.addEventListener('click', openCreateResellerModal);
+
+['users-app-select', 'keys-app-select', 'hwids-app-select', 'logs-app-select'].forEach(selId => {
+  const sel = $(selId);
+  if (!sel) return;
+  sel.addEventListener('change', async () => {
+    state.activeAppId = parseInt(sel.value, 10) || 1;
+    syncAppSelectors();
+    if (state.tab === 'users') await loadUsers();
+    else if (state.tab === 'keys') await loadKeys();
+    else if (state.tab === 'hwids') await loadHwids();
+    else if (state.tab === 'logs') await loadLogs();
+  });
 });
 
 boot();

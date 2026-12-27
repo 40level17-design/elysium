@@ -123,21 +123,23 @@ app.MapPost("/api/v1/init", (ClientInitRequest req, HttpContext ctx) =>
 {
     var settings = repo.GetSettings();
     string hwid = (req.Hwid ?? "").Trim();
-    var check = ValidateApp(settings, req.Name, req.OwnerId, req.Secret, req.Version);
-    if (!check.Ok)
+    var check = ResolveAndValidateApp(settings, req.Name, req.OwnerId, req.Secret, req.Version);
+    if (!check.Ok || check.App is null)
         return Results.Ok(SignSimpleFailure("init", check.Error, hwid, false, false, false, false, req.Nonce));
+    var clientApp = check.App;
+    string webhookUrl = string.IsNullOrWhiteSpace(clientApp.DiscordWebhook) ? settings.DiscordWebhook : clientApp.DiscordWebhook;
     if (!ConsumeNonce(req.Nonce))
         return Results.Ok(SignSimpleFailure("init", "Invalid or replayed request nonce.", hwid, false, false, false, false, req.Nonce));
 
     string ip = GetClientIp(ctx);
     long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-    var hwidCheck = EvaluateHwidAccess(hwid, settings, now);
+    var hwidCheck = EvaluateHwidAccess(hwid, settings, clientApp.Id, now);
 
     if (settings.HwidStartupEnforce && !hwidCheck.Ok)
     {
         string subject = string.IsNullOrWhiteSpace(hwid) ? "missing-hwid" : hwid;
         BlockRejectedHwid(hwid, hwidCheck.Error, subject, ip);
-        LogAndNotify("init", subject, false, hwidCheck.Error, ip, hwid, settings.DiscordWebhook);
+        LogAndNotify("init", subject, false, hwidCheck.Error, ip, hwid, webhookUrl, clientApp.Id);
         return Results.Ok(SignSimpleFailure("init", hwidCheck.Error, hwid, false, false, true, !string.IsNullOrWhiteSpace(hwid), req.Nonce, selfDelete: true));
     }
 
@@ -145,7 +147,7 @@ app.MapPost("/api/v1/init", (ClientInitRequest req, HttpContext ctx) =>
     {
         string subject = string.IsNullOrWhiteSpace(hwid) ? "missing-hwid" : hwid;
         BlockRejectedHwid(hwid, hwidCheck.Error, subject, ip);
-        LogAndNotify("init", subject, false, hwidCheck.Error, ip, hwid, settings.DiscordWebhook);
+        LogAndNotify("init", subject, false, hwidCheck.Error, ip, hwid, webhookUrl, clientApp.Id);
         return Results.Ok(SignSimpleFailure("init", hwidCheck.Error, hwid, false, false, true, true, req.Nonce, selfDelete: true));
     }
 
@@ -157,7 +159,7 @@ app.MapPost("/api/v1/init", (ClientInitRequest req, HttpContext ctx) =>
         if (!proofCheck.Ok)
         {
             BlockRejectedHwid(hwid, proofCheck.Error, hwid, ip);
-            LogAndNotify("init", hwid, false, proofCheck.Error, ip, hwid, settings.DiscordWebhook);
+            LogAndNotify("init", hwid, false, proofCheck.Error, ip, hwid, webhookUrl, clientApp.Id);
             return Results.Ok(SignSimpleFailure("init", proofCheck.Error, hwid, false, false, true, true, req.Nonce, selfDelete: true));
         }
 
@@ -165,7 +167,7 @@ app.MapPost("/api/v1/init", (ClientInitRequest req, HttpContext ctx) =>
         if (!devCheck.Ok)
         {
             BlockRejectedHwid(hwid, devCheck.Error, hwid, ip);
-            LogAndNotify("init", hwid, false, devCheck.Error, ip, hwid, settings.DiscordWebhook);
+            LogAndNotify("init", hwid, false, devCheck.Error, ip, hwid, webhookUrl, clientApp.Id);
             return Results.Ok(SignSimpleFailure("init", devCheck.Error, hwid, false, false, true, true, req.Nonce, selfDelete: true));
         }
 
@@ -173,7 +175,7 @@ app.MapPost("/api/v1/init", (ClientInitRequest req, HttpContext ctx) =>
         bool isAdmin = entry.Role.Equals("admin", StringComparison.OrdinalIgnoreCase);
         string expiryText = FormatExpiryText(entry.ExpiresAt);
         string displayUser = string.IsNullOrWhiteSpace(entry.Note) ? entry.Hwid : entry.Note;
-        return Results.Ok(BuildSignedAuthSuccess("init", settings, hwid, hwProof, displayUser, entry.Role, isAdmin, expiryText, entry.ExpiresAt ?? 0, req.ClientPub, req.Nonce, now, ip, "Initialized.", shadowBan: entry.ShadowBanned));
+        return Results.Ok(BuildSignedAuthSuccess("init", clientApp, hwid, hwProof, displayUser, entry.Role, isAdmin, expiryText, entry.ExpiresAt ?? 0, req.ClientPub, req.Nonce, now, ip, "Initialized.", shadowBan: entry.ShadowBanned));
     }
 
     string initSig = SignClientResponseEcdsa(serverSigningKey, "init", true, false, false, hwid, (req.HwProof ?? "").Trim(), false, "N/A", "", "", now, 0, "", "", req.Nonce);
@@ -181,8 +183,8 @@ app.MapPost("/api/v1/init", (ClientInitRequest req, HttpContext ctx) =>
     {
         success = true,
         message = "Initialized.",
-        appName = settings.AppName,
-        version = settings.Version,
+        appName = clientApp.AppName,
+        version = clientApp.Version,
         hwidAppended = false,
         hwidAuthorized = false,
         hwidUnauthorized = false,
@@ -200,19 +202,21 @@ app.MapPost("/api/v1/hwid", (ClientHwidRequest req, HttpContext ctx) =>
     string ip = GetClientIp(ctx);
     string hwid = (req.Hwid ?? "").Trim();
 
-    var appCheck = ValidateApp(settings, req.Name, req.OwnerId, req.Secret, req.Version);
-    if (!appCheck.Ok)
+    var appCheck = ResolveAndValidateApp(settings, req.Name, req.OwnerId, req.Secret, req.Version);
+    if (!appCheck.Ok || appCheck.App is null)
         return Results.Ok(SignSimpleFailure("hwid", appCheck.Error, hwid, false, false, false, false, req.Nonce));
+    var clientApp = appCheck.App;
+    string webhookUrl = string.IsNullOrWhiteSpace(clientApp.DiscordWebhook) ? settings.DiscordWebhook : clientApp.DiscordWebhook;
     if (!ConsumeNonce(req.Nonce))
         return Results.Ok(SignSimpleFailure("hwid", "Invalid or replayed request nonce.", hwid, false, false, false, false, req.Nonce));
 
     long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-    var hwidCheck = EvaluateHwidAccess(hwid, settings, now);
+    var hwidCheck = EvaluateHwidAccess(hwid, settings, clientApp.Id, now);
     if (!hwidCheck.Ok || hwidCheck.Entry is null)
     {
         string subject = string.IsNullOrWhiteSpace(hwid) ? "missing-hwid" : hwid;
         BlockRejectedHwid(hwid, hwidCheck.Error, subject, ip);
-        LogAndNotify("hwid", subject, false, hwidCheck.Error, ip, hwid, settings.DiscordWebhook);
+        LogAndNotify("hwid", subject, false, hwidCheck.Error, ip, hwid, webhookUrl, clientApp.Id);
         return Results.Ok(SignSimpleFailure("hwid", hwidCheck.Error, hwid, false, false, true, !string.IsNullOrWhiteSpace(hwid), req.Nonce, selfDelete: true));
     }
 
@@ -223,7 +227,7 @@ app.MapPost("/api/v1/hwid", (ClientHwidRequest req, HttpContext ctx) =>
     if (!proofCheck.Ok)
     {
         BlockRejectedHwid(hwid, proofCheck.Error, displayName, ip);
-        LogAndNotify("hwid", displayName, false, proofCheck.Error, ip, hwid, settings.DiscordWebhook);
+        LogAndNotify("hwid", displayName, false, proofCheck.Error, ip, hwid, webhookUrl, clientApp.Id);
         return Results.Ok(SignSimpleFailure("hwid", proofCheck.Error, hwid, false, false, true, true, req.Nonce, selfDelete: true));
     }
 
@@ -231,16 +235,16 @@ app.MapPost("/api/v1/hwid", (ClientHwidRequest req, HttpContext ctx) =>
     if (!devCheck.Ok)
     {
         BlockRejectedHwid(hwid, devCheck.Error, displayName, ip);
-        LogAndNotify("hwid", displayName, false, devCheck.Error, ip, hwid, settings.DiscordWebhook);
+        LogAndNotify("hwid", displayName, false, devCheck.Error, ip, hwid, webhookUrl, clientApp.Id);
         return Results.Ok(SignSimpleFailure("hwid", devCheck.Error, hwid, false, false, true, true, req.Nonce, selfDelete: true));
     }
 
     bgWriteQueue.Writer.TryWrite(() => repo.RecordHwidLogin(entry.Id, ip));
     bool isAdmin = entry.Role.Equals("admin", StringComparison.OrdinalIgnoreCase);
     string expiryText = FormatExpiryText(entry.ExpiresAt);
-    LogAndNotify("hwid", displayName, true, $"HWID authenticated ({entry.Role}, {expiryText}).", ip, hwid, settings.DiscordWebhook);
+    LogAndNotify("hwid", displayName, true, $"HWID authenticated ({clientApp.AppName}, {entry.Role}, {expiryText}).", ip, hwid, webhookUrl, clientApp.Id);
 
-    return Results.Ok(BuildSignedAuthSuccess("hwid", settings, hwid, hwProof, displayName, entry.Role, isAdmin, expiryText, entry.ExpiresAt ?? 0, req.ClientPub, req.Nonce, now, ip, "HWID authenticated.", shadowBan: entry.ShadowBanned));
+    return Results.Ok(BuildSignedAuthSuccess("hwid", clientApp, hwid, hwProof, displayName, entry.Role, isAdmin, expiryText, entry.ExpiresAt ?? 0, req.ClientPub, req.Nonce, now, ip, "HWID authenticated.", shadowBan: entry.ShadowBanned));
 });
 
 app.MapPost("/api/v1/login", (ClientLoginRequest req, HttpContext ctx) =>
@@ -251,24 +255,26 @@ app.MapPost("/api/v1/login", (ClientLoginRequest req, HttpContext ctx) =>
     string password = req.Password ?? "";
     string hwid = (req.Hwid ?? "").Trim();
 
-    var appCheck = ValidateApp(settings, req.Name, req.OwnerId, req.Secret, req.Version);
-    if (!appCheck.Ok)
+    var appCheck = ResolveAndValidateApp(settings, req.Name, req.OwnerId, req.Secret, req.Version);
+    if (!appCheck.Ok || appCheck.App is null)
         return Results.Ok(SignSimpleFailure("login", appCheck.Error, hwid, false, false, false, false, req.Nonce));
+    var clientApp = appCheck.App;
+    string webhookUrl = string.IsNullOrWhiteSpace(clientApp.DiscordWebhook) ? settings.DiscordWebhook : clientApp.DiscordWebhook;
     if (!ConsumeNonce(req.Nonce))
         return Results.Ok(SignSimpleFailure("login", "Invalid or replayed request nonce.", hwid, false, false, false, false, req.Nonce));
 
     if (string.IsNullOrWhiteSpace(hwid))
     {
-        LogAndNotify("login", username, false, "HWID missing.", ip, hwid, settings.DiscordWebhook);
+        LogAndNotify("login", username, false, "HWID missing.", ip, hwid, webhookUrl, clientApp.Id);
         return Results.Ok(SignSimpleFailure("login", "Hardware ID is required.", hwid, false, false, true, false, req.Nonce, selfDelete: true));
     }
 
     long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-    var hwidPolicy = VerifyLoginHwidPolicy(hwid, settings, now);
+    var hwidPolicy = VerifyLoginHwidPolicy(hwid, settings, clientApp.Id, now);
     if (!hwidPolicy.Ok || hwidPolicy.Entry is null)
     {
         BlockRejectedHwid(hwid, hwidPolicy.Error, username, ip);
-        LogAndNotify("login", username, false, hwidPolicy.Error, ip, hwid, settings.DiscordWebhook);
+        LogAndNotify("login", username, false, hwidPolicy.Error, ip, hwid, webhookUrl, clientApp.Id);
         return Results.Ok(SignSimpleFailure("login", hwidPolicy.Error, hwid, false, false, true, true, req.Nonce, selfDelete: true));
     }
 
@@ -277,7 +283,7 @@ app.MapPost("/api/v1/login", (ClientLoginRequest req, HttpContext ctx) =>
     if (!proofCheck.Ok)
     {
         BlockRejectedHwid(hwid, proofCheck.Error, username, ip);
-        LogAndNotify("login", username, false, proofCheck.Error, ip, hwid, settings.DiscordWebhook);
+        LogAndNotify("login", username, false, proofCheck.Error, ip, hwid, webhookUrl, clientApp.Id);
         return Results.Ok(SignSimpleFailure("login", proofCheck.Error, hwid, false, false, true, true, req.Nonce, selfDelete: true));
     }
 
@@ -285,37 +291,37 @@ app.MapPost("/api/v1/login", (ClientLoginRequest req, HttpContext ctx) =>
     if (!devCheck.Ok)
     {
         BlockRejectedHwid(hwid, devCheck.Error, username, ip);
-        LogAndNotify("login", username, false, devCheck.Error, ip, hwid, settings.DiscordWebhook);
+        LogAndNotify("login", username, false, devCheck.Error, ip, hwid, webhookUrl, clientApp.Id);
         return Results.Ok(SignSimpleFailure("login", devCheck.Error, hwid, false, false, true, true, req.Nonce, selfDelete: true));
     }
 
     if (string.IsNullOrWhiteSpace(username) || string.IsNullOrWhiteSpace(password))
         return Results.Ok(SignSimpleFailure("login", "Username and password are required.", hwid, hwidPolicy.Appended, false, false, false, req.Nonce));
 
-    var user = repo.GetUserByUsername(username);
+    var user = repo.GetUserByUsername(username, clientApp.Id);
     if (user is null || !SecurityHelper.VerifyPassword(password, user.PasswordHash))
     {
-        LogAndNotify("login", username, false, "Invalid username or password.", ip, hwid, settings.DiscordWebhook);
+        LogAndNotify("login", username, false, $"Invalid username or password ({clientApp.AppName}).", ip, hwid, webhookUrl, clientApp.Id);
         return Results.Ok(SignSimpleFailure("login", "Invalid username or password.", hwid, hwidPolicy.Appended, false, false, false, req.Nonce));
     }
 
     if (user.Banned)
     {
         string msg = string.IsNullOrWhiteSpace(user.BanReason) ? "Account is banned." : $"Banned: {user.BanReason}";
-        LogAndNotify("login", username, false, msg, ip, hwid, settings.DiscordWebhook);
+        LogAndNotify("login", username, false, msg, ip, hwid, webhookUrl, clientApp.Id);
         return Results.Ok(SignSimpleFailure("login", msg, hwid, hwidPolicy.Appended, false, false, false, req.Nonce));
     }
 
     if (user.ExpiresAt.HasValue && user.ExpiresAt.Value <= now)
     {
-        LogAndNotify("login", username, false, "Subscription expired.", ip, hwid, settings.DiscordWebhook);
+        LogAndNotify("login", username, false, "Subscription expired.", ip, hwid, webhookUrl, clientApp.Id);
         return Results.Ok(SignSimpleFailure("login", "Subscription expired. Contact admin to renew.", hwid, hwidPolicy.Appended, false, false, false, req.Nonce));
     }
 
     if (user.HwidLock && !string.IsNullOrWhiteSpace(user.Hwid) && !string.Equals(user.Hwid, hwid, StringComparison.OrdinalIgnoreCase))
     {
         BlockRejectedHwid(hwid, $"HWID mismatch for user '{username}'", username, ip);
-        LogAndNotify("login", username, false, "HWID mismatch.", ip, hwid, settings.DiscordWebhook);
+        LogAndNotify("login", username, false, "HWID mismatch.", ip, hwid, webhookUrl, clientApp.Id);
         return Results.Ok(SignSimpleFailure("login", "HWID mismatch. Your HWID has been blocked; unblock via website.", hwid, false, false, true, true, req.Nonce, selfDelete: true));
     }
 
@@ -327,9 +333,9 @@ app.MapPost("/api/v1/login", (ClientLoginRequest req, HttpContext ctx) =>
         bgWriteQueue.Writer.TryWrite(() => repo.RecordUserLogin(user.Id, boundHwid, ip));
     bool isAdmin = user.Role.Equals("admin", StringComparison.OrdinalIgnoreCase);
     string expiryText = FormatExpiryText(user.ExpiresAt);
-    LogAndNotify("login", user.Username, true, $"Logged in ({user.Role}, {expiryText}).", ip, hwid, settings.DiscordWebhook);
+    LogAndNotify("login", user.Username, true, $"Logged in ({clientApp.AppName}, {user.Role}, {expiryText}).", ip, hwid, webhookUrl, clientApp.Id);
 
-    return Results.Ok(BuildSignedAuthSuccess("login", settings, hwid, hwProof, user.Username, user.Role, isAdmin, expiryText, user.ExpiresAt ?? 0, req.ClientPub, req.Nonce, now, ip, "Authenticated.", shadowBan: hwidPolicy.Entry.ShadowBanned));
+    return Results.Ok(BuildSignedAuthSuccess("login", clientApp, hwid, hwProof, user.Username, user.Role, isAdmin, expiryText, user.ExpiresAt ?? 0, req.ClientPub, req.Nonce, now, ip, "Authenticated.", shadowBan: hwidPolicy.Entry.ShadowBanned));
 });
 
 app.MapPost("/api/v1/license", (ClientLicenseRequest req, HttpContext ctx) =>
@@ -339,9 +345,11 @@ app.MapPost("/api/v1/license", (ClientLicenseRequest req, HttpContext ctx) =>
     string keyVal = (req.Key ?? "").Trim();
     string hwid = (req.Hwid ?? "").Trim();
 
-    var appCheck = ValidateApp(settings, req.Name, req.OwnerId, req.Secret, req.Version);
-    if (!appCheck.Ok)
+    var appCheck = ResolveAndValidateApp(settings, req.Name, req.OwnerId, req.Secret, req.Version);
+    if (!appCheck.Ok || appCheck.App is null)
         return Results.Ok(SignSimpleFailure("license", appCheck.Error, hwid, false, false, false, false, req.Nonce));
+    var clientApp = appCheck.App;
+    string webhookUrl = string.IsNullOrWhiteSpace(clientApp.DiscordWebhook) ? settings.DiscordWebhook : clientApp.DiscordWebhook;
     if (!ConsumeNonce(req.Nonce))
         return Results.Ok(SignSimpleFailure("license", "Invalid or replayed request nonce.", hwid, false, false, false, false, req.Nonce));
 
@@ -349,11 +357,11 @@ app.MapPost("/api/v1/license", (ClientLicenseRequest req, HttpContext ctx) =>
         return Results.Ok(SignSimpleFailure("license", "Hardware ID is required.", hwid, false, false, true, false, req.Nonce, selfDelete: true));
 
     long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-    var hwidPolicy = VerifyLoginHwidPolicy(hwid, settings, now);
+    var hwidPolicy = VerifyLoginHwidPolicy(hwid, settings, clientApp.Id, now);
     if (!hwidPolicy.Ok || hwidPolicy.Entry is null)
     {
         BlockRejectedHwid(hwid, hwidPolicy.Error, keyVal, ip);
-        LogAndNotify("license", keyVal, false, hwidPolicy.Error, ip, hwid, settings.DiscordWebhook);
+        LogAndNotify("license", keyVal, false, hwidPolicy.Error, ip, hwid, webhookUrl, clientApp.Id);
         return Results.Ok(SignSimpleFailure("license", hwidPolicy.Error, hwid, false, false, true, true, req.Nonce, selfDelete: true));
     }
 
@@ -362,7 +370,7 @@ app.MapPost("/api/v1/license", (ClientLicenseRequest req, HttpContext ctx) =>
     if (!proofCheck.Ok)
     {
         BlockRejectedHwid(hwid, proofCheck.Error, keyVal, ip);
-        LogAndNotify("license", keyVal, false, proofCheck.Error, ip, hwid, settings.DiscordWebhook);
+        LogAndNotify("license", keyVal, false, proofCheck.Error, ip, hwid, webhookUrl, clientApp.Id);
         return Results.Ok(SignSimpleFailure("license", proofCheck.Error, hwid, false, false, true, true, req.Nonce, selfDelete: true));
     }
 
@@ -370,23 +378,23 @@ app.MapPost("/api/v1/license", (ClientLicenseRequest req, HttpContext ctx) =>
     if (!devCheck.Ok)
     {
         BlockRejectedHwid(hwid, devCheck.Error, keyVal, ip);
-        LogAndNotify("license", keyVal, false, devCheck.Error, ip, hwid, settings.DiscordWebhook);
+        LogAndNotify("license", keyVal, false, devCheck.Error, ip, hwid, webhookUrl, clientApp.Id);
         return Results.Ok(SignSimpleFailure("license", devCheck.Error, hwid, false, false, true, true, req.Nonce, selfDelete: true));
     }
 
     if (string.IsNullOrWhiteSpace(keyVal))
         return Results.Ok(SignSimpleFailure("license", "License key is required.", hwid, hwidPolicy.Appended, false, false, false, req.Nonce));
 
-    var key = repo.GetKeyByValue(keyVal);
+    var key = repo.GetKeyByValue(keyVal, clientApp.Id);
     if (key is null)
     {
-        LogAndNotify("license", keyVal, false, "Invalid license key.", ip, hwid, settings.DiscordWebhook);
+        LogAndNotify("license", keyVal, false, $"Invalid license key ({clientApp.AppName}).", ip, hwid, webhookUrl, clientApp.Id);
         return Results.Ok(SignSimpleFailure("license", "Invalid license key.", hwid, hwidPolicy.Appended, false, false, false, req.Nonce));
     }
 
     if (key.Banned)
     {
-        LogAndNotify("license", key.Key, false, "License key is banned.", ip, hwid, settings.DiscordWebhook);
+        LogAndNotify("license", key.Key, false, "License key is banned.", ip, hwid, webhookUrl, clientApp.Id);
         return Results.Ok(SignSimpleFailure("license", "License key is banned.", hwid, hwidPolicy.Appended, false, false, false, req.Nonce));
     }
 
@@ -397,14 +405,14 @@ app.MapPost("/api/v1/license", (ClientLicenseRequest req, HttpContext ctx) =>
     }
     else if (expiresAt.HasValue && expiresAt.Value <= now)
     {
-        LogAndNotify("license", key.Key, false, "License key expired.", ip, hwid, settings.DiscordWebhook);
+        LogAndNotify("license", key.Key, false, "License key expired.", ip, hwid, webhookUrl, clientApp.Id);
         return Results.Ok(SignSimpleFailure("license", "License key expired.", hwid, hwidPolicy.Appended, false, false, false, req.Nonce));
     }
 
     if (key.HwidLock && !string.IsNullOrWhiteSpace(key.Hwid) && !string.Equals(key.Hwid, hwid, StringComparison.OrdinalIgnoreCase))
     {
         BlockRejectedHwid(hwid, $"License HWID mismatch for '{key.Key}'", key.Key, ip);
-        LogAndNotify("license", key.Key, false, "License HWID mismatch.", ip, hwid, settings.DiscordWebhook);
+        LogAndNotify("license", key.Key, false, "License HWID mismatch.", ip, hwid, webhookUrl, clientApp.Id);
         return Results.Ok(SignSimpleFailure("license", "License is locked to another PC. Your HWID has been blocked; unblock via website.", hwid, false, false, true, true, req.Nonce, selfDelete: true));
     }
 
@@ -416,9 +424,9 @@ app.MapPost("/api/v1/license", (ClientLicenseRequest req, HttpContext ctx) =>
         bgWriteQueue.Writer.TryWrite(() => repo.ActivateLicenseKey(key.Id, "LicenseKey", boundKeyHwid, expiresAt));
     bool isAdmin = key.Role.Equals("admin", StringComparison.OrdinalIgnoreCase);
     string expiryText = FormatExpiryText(expiresAt);
-    LogAndNotify("license", key.Key, true, $"License authenticated ({key.Role}, {expiryText}).", ip, hwid, settings.DiscordWebhook);
+    LogAndNotify("license", key.Key, true, $"License authenticated ({clientApp.AppName}, {key.Role}, {expiryText}).", ip, hwid, webhookUrl, clientApp.Id);
 
-    return Results.Ok(BuildSignedAuthSuccess("license", settings, hwid, hwProof, key.Key, key.Role, isAdmin, expiryText, expiresAt ?? 0, req.ClientPub, req.Nonce, now, ip, "License authenticated.", shadowBan: hwidPolicy.Entry.ShadowBanned));
+    return Results.Ok(BuildSignedAuthSuccess("license", clientApp, hwid, hwProof, key.Key, key.Role, isAdmin, expiryText, expiresAt ?? 0, req.ClientPub, req.Nonce, now, ip, "License authenticated.", shadowBan: hwidPolicy.Entry.ShadowBanned));
 });
 
 app.MapPost("/api/v1/register", (ClientRegisterRequest req, HttpContext ctx) =>
@@ -430,20 +438,22 @@ app.MapPost("/api/v1/register", (ClientRegisterRequest req, HttpContext ctx) =>
     string keyVal = (req.Key ?? "").Trim();
     string hwid = (req.Hwid ?? "").Trim();
 
-    var appCheck = ValidateApp(settings, req.Name, req.OwnerId, req.Secret, req.Version);
-    if (!appCheck.Ok)
+    var appCheck = ResolveAndValidateApp(settings, req.Name, req.OwnerId, req.Secret, req.Version);
+    if (!appCheck.Ok || appCheck.App is null)
         return Results.Ok(SignSimpleFailure("register", appCheck.Error, hwid, false, false, false, false, req.Nonce));
+    var clientApp = appCheck.App;
+    string webhookUrl = string.IsNullOrWhiteSpace(clientApp.DiscordWebhook) ? settings.DiscordWebhook : clientApp.DiscordWebhook;
     if (!ConsumeNonce(req.Nonce))
         return Results.Ok(SignSimpleFailure("register", "Invalid or replayed request nonce.", hwid, false, false, false, false, req.Nonce));
     if (string.IsNullOrWhiteSpace(hwid))
         return Results.Ok(SignSimpleFailure("register", "Hardware ID is required.", hwid, false, false, true, false, req.Nonce, selfDelete: true));
 
     long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-    var hwidPolicy = VerifyLoginHwidPolicy(hwid, settings, now);
+    var hwidPolicy = VerifyLoginHwidPolicy(hwid, settings, clientApp.Id, now);
     if (!hwidPolicy.Ok || hwidPolicy.Entry is null)
     {
         BlockRejectedHwid(hwid, hwidPolicy.Error, username, ip);
-        LogAndNotify("register", username, false, hwidPolicy.Error, ip, hwid, settings.DiscordWebhook);
+        LogAndNotify("register", username, false, hwidPolicy.Error, ip, hwid, webhookUrl, clientApp.Id);
         return Results.Ok(SignSimpleFailure("register", hwidPolicy.Error, hwid, false, false, true, true, req.Nonce, selfDelete: true));
     }
 
@@ -452,7 +462,7 @@ app.MapPost("/api/v1/register", (ClientRegisterRequest req, HttpContext ctx) =>
     if (!proofCheck.Ok)
     {
         BlockRejectedHwid(hwid, proofCheck.Error, username, ip);
-        LogAndNotify("register", username, false, proofCheck.Error, ip, hwid, settings.DiscordWebhook);
+        LogAndNotify("register", username, false, proofCheck.Error, ip, hwid, webhookUrl, clientApp.Id);
         return Results.Ok(SignSimpleFailure("register", proofCheck.Error, hwid, false, false, true, true, req.Nonce, selfDelete: true));
     }
 
@@ -460,7 +470,7 @@ app.MapPost("/api/v1/register", (ClientRegisterRequest req, HttpContext ctx) =>
     if (!devCheck.Ok)
     {
         BlockRejectedHwid(hwid, devCheck.Error, username, ip);
-        LogAndNotify("register", username, false, devCheck.Error, ip, hwid, settings.DiscordWebhook);
+        LogAndNotify("register", username, false, devCheck.Error, ip, hwid, webhookUrl, clientApp.Id);
         return Results.Ok(SignSimpleFailure("register", devCheck.Error, hwid, false, false, true, true, req.Nonce, selfDelete: true));
     }
 
@@ -471,13 +481,13 @@ app.MapPost("/api/v1/register", (ClientRegisterRequest req, HttpContext ctx) =>
     if (string.IsNullOrWhiteSpace(keyVal))
         return Results.Ok(SignSimpleFailure("register", "License key is required.", hwid, hwidPolicy.Appended, false, false, false, req.Nonce));
 
-    if (repo.GetUserByUsername(username) is not null)
+    if (repo.GetUserByUsername(username, clientApp.Id) is not null)
         return Results.Ok(SignSimpleFailure("register", "Username already exists.", hwid, hwidPolicy.Appended, false, false, false, req.Nonce));
 
-    var key = repo.GetKeyByValue(keyVal);
+    var key = repo.GetKeyByValue(keyVal, clientApp.Id);
     if (key is null || key.Banned || key.Used)
     {
-        LogAndNotify("register", username, false, "Invalid or already used license key.", ip, hwid, settings.DiscordWebhook);
+        LogAndNotify("register", username, false, "Invalid or already used license key.", ip, hwid, webhookUrl, clientApp.Id);
         return Results.Ok(SignSimpleFailure("register", "Invalid or already used license key.", hwid, hwidPolicy.Appended, false, false, false, req.Nonce));
     }
 
@@ -485,20 +495,20 @@ app.MapPost("/api/v1/register", (ClientRegisterRequest req, HttpContext ctx) =>
         !string.Equals(key.Hwid, hwid, StringComparison.OrdinalIgnoreCase))
     {
         BlockRejectedHwid(hwid, $"Pre-bound key HWID mismatch for '{key.Key}'", username, ip);
-        LogAndNotify("register", username, false, "Pre-bound key HWID mismatch.", ip, hwid, settings.DiscordWebhook);
+        LogAndNotify("register", username, false, "Pre-bound key HWID mismatch.", ip, hwid, webhookUrl, clientApp.Id);
         return Results.Ok(SignSimpleFailure("register", "License key is restricted to another HWID.", hwid, false, false, true, true, req.Nonce, selfDelete: true));
     }
 
-    var user = repo.CreateUser(username, password, key.Role, key.DurationDays, key.HwidLock, $"Registered via {key.Key}");
+    var user = repo.CreateUser(username, password, key.Role, key.DurationDays, key.HwidLock, $"Registered via {key.Key}", appId: clientApp.Id);
     if (user.HwidLock && !string.IsNullOrWhiteSpace(hwid))
         repo.RecordUserLogin(user.Id, hwid, ip);
     repo.ActivateLicenseKey(key.Id, user.Username, key.HwidLock ? hwid : "", user.ExpiresAt);
 
     bool isAdmin = user.Role.Equals("admin", StringComparison.OrdinalIgnoreCase);
     string expiryText = FormatExpiryText(user.ExpiresAt);
-    LogAndNotify("register", user.Username, true, $"Registered with key {key.Key} ({user.Role}, {expiryText}).", ip, hwid, settings.DiscordWebhook);
+    LogAndNotify("register", user.Username, true, $"Registered with key {key.Key} ({clientApp.AppName}, {user.Role}, {expiryText}).", ip, hwid, webhookUrl, clientApp.Id);
 
-    return Results.Ok(BuildSignedAuthSuccess("register", settings, hwid, hwProof, user.Username, user.Role, isAdmin, expiryText, user.ExpiresAt ?? 0, req.ClientPub, req.Nonce, now, ip, "Account registered and activated.", shadowBan: hwidPolicy.Entry.ShadowBanned));
+    return Results.Ok(BuildSignedAuthSuccess("register", clientApp, hwid, hwProof, user.Username, user.Role, isAdmin, expiryText, user.ExpiresAt ?? 0, req.ClientPub, req.Nonce, now, ip, "Account registered and activated.", shadowBan: hwidPolicy.Entry.ShadowBanned));
 });
 
 app.MapPost("/api/v1/heartbeat", (ClientHeartbeatRequest req, HttpContext ctx) =>
@@ -508,15 +518,17 @@ app.MapPost("/api/v1/heartbeat", (ClientHeartbeatRequest req, HttpContext ctx) =
     string hwid = (req.Hwid ?? "").Trim();
     string sid = (req.SessionId ?? "").Trim();
 
-    var appCheck = ValidateApp(settings, req.Name, req.OwnerId, req.Secret, req.Version);
-    if (!appCheck.Ok)
+    var appCheck = ResolveAndValidateApp(settings, req.Name, req.OwnerId, req.Secret, req.Version);
+    if (!appCheck.Ok || appCheck.App is null)
         return Results.Ok(SignSimpleFailure("heartbeat", appCheck.Error, hwid, false, false, false, false, req.Nonce));
+    var clientApp = appCheck.App;
+    string webhookUrl = string.IsNullOrWhiteSpace(clientApp.DiscordWebhook) ? settings.DiscordWebhook : clientApp.DiscordWebhook;
     if (!ConsumeNonce(req.Nonce))
         return Results.Ok(SignSimpleFailure("heartbeat", "Invalid or replayed request nonce.", hwid, false, false, false, false, req.Nonce));
 
     long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
     var sess = repo.GetSession(sid);
-    if (sess is null || sess.Revoked || sess.ExpiresAt <= now)
+    if (sess is null || sess.Revoked || sess.ExpiresAt <= now || sess.AppId != clientApp.Id)
     {
         return Results.Ok(SignSimpleFailure("heartbeat", "Session expired or revoked. Sign in again.", hwid, false, false, false, false, req.Nonce));
     }
@@ -527,16 +539,16 @@ app.MapPost("/api/v1/heartbeat", (ClientHeartbeatRequest req, HttpContext ctx) =
     {
         repo.RevokeSession(sid);
         BlockRejectedHwid(hwid, "Session HWID/hardware proof mismatch", sess.Subject, ip);
-        LogAndNotify("heartbeat", sess.Subject, false, "Session HWID/proof hijack blocked.", ip, hwid, settings.DiscordWebhook);
+        LogAndNotify("heartbeat", sess.Subject, false, "Session HWID/proof hijack blocked.", ip, hwid, webhookUrl, clientApp.Id);
         return Results.Ok(SignSimpleFailure("heartbeat", "Session hardware mismatch.", hwid, false, false, true, true, req.Nonce, selfDelete: true));
     }
 
-    var hwidPolicy = VerifyLoginHwidPolicy(hwid, settings, now);
+    var hwidPolicy = VerifyLoginHwidPolicy(hwid, settings, clientApp.Id, now);
     if (!hwidPolicy.Ok || hwidPolicy.Entry is null)
     {
         repo.RevokeSession(sid);
         BlockRejectedHwid(hwid, hwidPolicy.Error, sess.Subject, ip);
-        LogAndNotify("heartbeat", sess.Subject, false, hwidPolicy.Error, ip, hwid, settings.DiscordWebhook);
+        LogAndNotify("heartbeat", sess.Subject, false, hwidPolicy.Error, ip, hwid, webhookUrl, clientApp.Id);
         return Results.Ok(SignSimpleFailure("heartbeat", hwidPolicy.Error, hwid, false, false, true, true, req.Nonce, selfDelete: true));
     }
 
@@ -545,14 +557,14 @@ app.MapPost("/api/v1/heartbeat", (ClientHeartbeatRequest req, HttpContext ctx) =
     {
         repo.RevokeSession(sid);
         BlockRejectedHwid(hwid, proofCheck.Error, sess.Subject, ip);
-        LogAndNotify("heartbeat", sess.Subject, false, proofCheck.Error, ip, hwid, settings.DiscordWebhook);
+        LogAndNotify("heartbeat", sess.Subject, false, proofCheck.Error, ip, hwid, webhookUrl, clientApp.Id);
         return Results.Ok(SignSimpleFailure("heartbeat", proofCheck.Error, hwid, false, false, true, true, req.Nonce, selfDelete: true));
     }
 
     long newExp = now + SessionTtlSeconds;
     repo.RefreshSession(sid, now, newExp, ip);
     bool isAdmin = sess.Role.Equals("admin", StringComparison.OrdinalIgnoreCase);
-    return Results.Ok(BuildSignedAuthSuccess("heartbeat", settings, hwid, hwProof, sess.Subject, sess.Role, isAdmin, "Active", newExp, req.ClientPub, req.Nonce, now, ip, "Session refreshed.", existingSessionId: sid, shadowBan: hwidPolicy.Entry.ShadowBanned));
+    return Results.Ok(BuildSignedAuthSuccess("heartbeat", clientApp, hwid, hwProof, sess.Subject, sess.Role, isAdmin, "Active", newExp, req.ClientPub, req.Nonce, now, ip, "Session refreshed.", existingSessionId: sid, shadowBan: hwidPolicy.Entry.ShadowBanned));
 });
 
 app.MapPost("/api/v1/manifest", (ClientManifestRequest req, HttpContext ctx) =>
@@ -563,15 +575,16 @@ app.MapPost("/api/v1/manifest", (ClientManifestRequest req, HttpContext ctx) =>
     string hwProof = (req.HwProof ?? "").Trim();
     string sid = (req.SessionId ?? "").Trim();
 
-    var appCheck = ValidateApp(settings, req.Name, req.OwnerId, null, req.Version);
-    if (!appCheck.Ok)
+    var appCheck = ResolveAndValidateApp(settings, req.Name, req.OwnerId, null, req.Version);
+    if (!appCheck.Ok || appCheck.App is null)
         return Results.Ok(new { success = false, message = appCheck.Error });
+    var clientApp = appCheck.App;
     if (!ConsumeNonce(req.Nonce))
         return Results.Ok(new { success = false, message = "Invalid nonce." });
 
     long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
     var sess = repo.GetSession(sid);
-    if (sess is null || sess.Revoked || sess.ExpiresAt <= now)
+    if (sess is null || sess.Revoked || sess.ExpiresAt <= now || sess.AppId != clientApp.Id)
         return Results.Ok(new { success = false, message = "Session expired." });
 
     if (!string.Equals(sess.Hwid, hwid, StringComparison.OrdinalIgnoreCase) ||
@@ -590,8 +603,8 @@ app.MapPost("/api/v1/manifest", (ClientManifestRequest req, HttpContext ctx) =>
         issuedAt = now,
         notAfter = now + 86400,
         buildId = CurrentBuildId,
-        minClient = settings.Version,
-        maxClient = settings.Version,
+        minClient = clientApp.Version,
+        maxClient = clientApp.Version,
         heartbeatSec = 90,
         features = new { safe = true, priv = isAdmin },
         nonce = req.Nonce ?? ""
@@ -642,15 +655,17 @@ app.MapPost("/api/v1/payload", (ClientPayloadRequest req, HttpContext ctx) =>
     string hwid = (req.Hwid ?? "").Trim();
     string sid = (req.SessionId ?? "").Trim();
 
-    var appCheck = ValidateApp(settings, req.Name, req.OwnerId, req.Secret, req.Version);
-    if (!appCheck.Ok)
+    var appCheck = ResolveAndValidateApp(settings, req.Name, req.OwnerId, req.Secret, req.Version);
+    if (!appCheck.Ok || appCheck.App is null)
         return Results.Ok(SignSimpleFailure("payload", appCheck.Error, hwid, false, false, false, false, req.Nonce));
+    var clientApp = appCheck.App;
+    string webhookUrl = string.IsNullOrWhiteSpace(clientApp.DiscordWebhook) ? settings.DiscordWebhook : clientApp.DiscordWebhook;
     if (!ConsumeNonce(req.Nonce))
         return Results.Ok(SignSimpleFailure("payload", "Invalid or replayed request nonce.", hwid, false, false, false, false, req.Nonce));
 
     long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
     var sess = repo.GetSession(sid);
-    if (sess is null || sess.Revoked || sess.ExpiresAt <= now)
+    if (sess is null || sess.Revoked || sess.ExpiresAt <= now || sess.AppId != clientApp.Id)
         return Results.Ok(SignSimpleFailure("payload", "Session expired or revoked. Sign in again.", hwid, false, false, false, false, req.Nonce));
 
     string hwProof = (req.HwProof ?? "").Trim();
@@ -659,16 +674,16 @@ app.MapPost("/api/v1/payload", (ClientPayloadRequest req, HttpContext ctx) =>
     {
         repo.RevokeSession(sid);
         BlockRejectedHwid(hwid, "Payload fetch HWID/proof hijack attempt", sess.Subject, ip);
-        LogAndNotify("payload", sess.Subject, false, "Payload hijack blocked.", ip, hwid, settings.DiscordWebhook);
+        LogAndNotify("payload", sess.Subject, false, "Payload hijack blocked.", ip, hwid, webhookUrl, clientApp.Id);
         return Results.Ok(SignSimpleFailure("payload", "Session hardware mismatch.", hwid, false, false, true, true, req.Nonce, selfDelete: true));
     }
 
-    var hwidPolicy = VerifyLoginHwidPolicy(hwid, settings, now);
+    var hwidPolicy = VerifyLoginHwidPolicy(hwid, settings, clientApp.Id, now);
     if (!hwidPolicy.Ok || hwidPolicy.Entry is null)
     {
         repo.RevokeSession(sid);
         BlockRejectedHwid(hwid, hwidPolicy.Error, sess.Subject, ip);
-        LogAndNotify("payload", sess.Subject, false, hwidPolicy.Error, ip, hwid, settings.DiscordWebhook);
+        LogAndNotify("payload", sess.Subject, false, hwidPolicy.Error, ip, hwid, webhookUrl, clientApp.Id);
         return Results.Ok(SignSimpleFailure("payload", hwidPolicy.Error, hwid, false, false, true, true, req.Nonce, selfDelete: true));
     }
 
@@ -677,7 +692,7 @@ app.MapPost("/api/v1/payload", (ClientPayloadRequest req, HttpContext ctx) =>
     {
         repo.RevokeSession(sid);
         BlockRejectedHwid(hwid, proofCheck.Error, sess.Subject, ip);
-        LogAndNotify("payload", sess.Subject, false, proofCheck.Error, ip, hwid, settings.DiscordWebhook);
+        LogAndNotify("payload", sess.Subject, false, proofCheck.Error, ip, hwid, webhookUrl, clientApp.Id);
         return Results.Ok(SignSimpleFailure("payload", proofCheck.Error, hwid, false, false, true, true, req.Nonce, selfDelete: true));
     }
 
@@ -791,15 +806,17 @@ app.MapPost("/api/v1/audit", async (ClientAuditRequest req, HttpContext ctx) =>
     string hwProof = (req.HwProof ?? "").Trim();
     string sid = (req.SessionId ?? "").Trim();
 
-    var appCheck = ValidateApp(settings, req.Name, req.OwnerId, null, req.Version);
-    if (!appCheck.Ok)
+    var appCheck = ResolveAndValidateApp(settings, req.Name, req.OwnerId, null, req.Version);
+    if (!appCheck.Ok || appCheck.App is null)
         return Results.Ok(new { success = false, message = appCheck.Error });
+    var clientApp = appCheck.App;
+    string webhookUrl = string.IsNullOrWhiteSpace(clientApp.DiscordWebhook) ? settings.DiscordWebhook : clientApp.DiscordWebhook;
     if (!ConsumeNonce(req.Nonce))
         return Results.Ok(new { success = false, message = "Invalid nonce." });
 
     long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
     var sess = repo.GetSession(sid);
-    if (sess is null || sess.Revoked || sess.ExpiresAt <= now)
+    if (sess is null || sess.Revoked || sess.ExpiresAt <= now || sess.AppId != clientApp.Id)
         return Results.Ok(new { success = false, sessionInvalid = true });
 
     if (!string.Equals(sess.Hwid, hwid, StringComparison.OrdinalIgnoreCase) ||
@@ -902,13 +919,28 @@ app.MapPost("/api/admin/login", (AdminLoginRequest req, HttpContext ctx) =>
     string user = (req.Username ?? "").Trim();
     string pass = req.Password ?? "";
 
-    if (!string.Equals(user, settings.AdminUsername, StringComparison.OrdinalIgnoreCase) ||
-        !SecurityHelper.VerifyPassword(pass, settings.AdminPasswordHash))
+    string role;
+    long assignedAppId;
+    string subject;
+
+    if (string.Equals(user, settings.AdminUsername, StringComparison.OrdinalIgnoreCase) &&
+        SecurityHelper.VerifyPassword(pass, settings.AdminPasswordHash))
     {
-        return Results.Unauthorized();
+        role = "admin";
+        assignedAppId = 0;
+        subject = settings.AdminUsername;
+    }
+    else
+    {
+        var reseller = repo.GetResellerByUsername(user);
+        if (reseller is null || reseller.Banned || !SecurityHelper.VerifyPassword(pass, reseller.PasswordHash))
+            return Results.Unauthorized();
+        role = "reseller";
+        assignedAppId = reseller.AppId;
+        subject = reseller.Username;
     }
 
-    string token = SecurityHelper.CreateAdminToken(settings.AdminUsername, settings.TokenSecret, TimeSpan.FromHours(24));
+    string token = SecurityHelper.CreateScopedToken(subject, role, assignedAppId, settings.TokenSecret, TimeSpan.FromHours(24));
     ctx.Response.Cookies.Append("elysiumx_admin_token", token, new CookieOptions
     {
         HttpOnly = true,
@@ -916,7 +948,7 @@ app.MapPost("/api/admin/login", (AdminLoginRequest req, HttpContext ctx) =>
         Expires = DateTimeOffset.UtcNow.AddHours(24)
     });
 
-    return Results.Ok(new { success = true, token, username = settings.AdminUsername });
+    return Results.Ok(new { success = true, token, username = subject, role, assignedAppId });
 });
 
 app.MapPost("/api/admin/logout", (HttpContext ctx) =>
@@ -927,44 +959,196 @@ app.MapPost("/api/admin/logout", (HttpContext ctx) =>
 
 app.MapGet("/api/admin/me", (HttpContext ctx) =>
 {
-    string? admin = RequireAdmin(ctx);
-    if (admin is null) return Results.Unauthorized();
-    return Results.Ok(new { username = admin, provider = repo.ProviderName });
+    var actor = RequireActor(ctx);
+    if (actor is null) return Results.Unauthorized();
+    return Results.Ok(new { username = actor.Value.Subject, role = actor.Value.Role, assignedAppId = actor.Value.AppId, provider = repo.ProviderName });
 });
 
-app.MapGet("/api/admin/overview", (HttpContext ctx) =>
+app.MapGet("/api/admin/overview", (HttpContext ctx, long? appId) =>
 {
-    if (RequireAdmin(ctx) is null) return Results.Unauthorized();
-    var stats = repo.GetStats();
+    var actor = RequireActor(ctx);
+    if (actor is null) return Results.Unauthorized();
+    bool isAdmin = actor.Value.Role == "admin";
     var settings = repo.GetSettings();
-    var logs = repo.GetLogs(15);
+    var allApps = repo.GetCustomApps();
+    var visibleApps = isAdmin ? allApps : allApps.Where(a => a.Id == actor.Value.AppId).ToList();
+    long? statsAppId = isAdmin ? (appId.HasValue && appId.Value > 0 ? appId.Value : null) : actor.Value.AppId;
+    var activeApp = isAdmin
+        ? (appId.HasValue ? allApps.FirstOrDefault(a => a.Id == appId.Value) : allApps.FirstOrDefault())
+        : visibleApps.FirstOrDefault();
+
+    var stats = repo.GetStats(statsAppId);
+    var logs = repo.GetLogs(15, isAdmin ? (appId.HasValue && appId.Value > 0 ? appId.Value : null) : actor.Value.AppId);
     return Results.Ok(new
     {
         stats,
         provider = repo.ProviderName,
+        role = actor.Value.Role,
+        assignedAppId = actor.Value.AppId,
+        apps = visibleApps.Select(a => new
+        {
+            a.Id,
+            a.AppName,
+            a.OwnerId,
+            a.AppSecret,
+            a.Version,
+            a.MaintenanceMode,
+            a.MaintenanceMessage,
+            a.DiscordWebhook,
+            a.IsDefault,
+            a.CreatedAt
+        }),
         app = new
         {
-            settings.AppName,
-            settings.OwnerId,
-            settings.AppSecret,
-            settings.Version,
-            settings.MaintenanceMode,
-            settings.MaintenanceMessage,
+            AppName = activeApp?.AppName ?? settings.AppName,
+            OwnerId = activeApp?.OwnerId ?? settings.OwnerId,
+            AppSecret = activeApp?.AppSecret ?? settings.AppSecret,
+            Version = activeApp?.Version ?? settings.Version,
+            MaintenanceMode = activeApp?.MaintenanceMode ?? settings.MaintenanceMode,
+            MaintenanceMessage = activeApp?.MaintenanceMessage ?? settings.MaintenanceMessage,
             settings.HwidLockDefault,
             settings.HwidWhitelistOnly,
             settings.HwidStartupEnforce,
             settings.AutoDeleteOnHwidFail,
-            settings.DiscordWebhook,
-            settings.AdminUsername
+            DiscordWebhook = activeApp?.DiscordWebhook ?? settings.DiscordWebhook,
+            AdminUsername = actor.Value.Subject
         },
         recentLogs = logs
     });
 });
 
-app.MapGet("/api/admin/users", (HttpContext ctx, string? search) =>
+app.MapGet("/api/admin/apps", (HttpContext ctx) =>
 {
     if (RequireAdmin(ctx) is null) return Results.Unauthorized();
-    var users = repo.GetUsers(search).Select(u => new
+    var apps = repo.GetCustomApps().Select(a =>
+    {
+        var st = repo.GetStats(a.Id);
+        return new
+        {
+            a.Id,
+            a.AppName,
+            a.OwnerId,
+            a.AppSecret,
+            a.Version,
+            a.MaintenanceMode,
+            a.MaintenanceMessage,
+            a.DiscordWebhook,
+            a.IsDefault,
+            a.CreatedAt,
+            st.TotalUsers,
+            st.ActiveUsers,
+            st.UnusedKeys,
+            st.TotalKeys,
+            st.TotalHwids,
+            st.ActiveHwids
+        };
+    });
+    return Results.Ok(apps);
+});
+
+app.MapPost("/api/admin/apps", (HttpContext ctx, CreateAppRequest req) =>
+{
+    if (RequireAdmin(ctx) is null) return Results.Unauthorized();
+    string appName = (req.AppName ?? "").Trim();
+    if (string.IsNullOrWhiteSpace(appName) || appName.Length < 2)
+        return Results.BadRequest(new { message = "Application name must be at least 2 characters." });
+    if (repo.GetCustomApps().Any(a => string.Equals(a.AppName, appName, StringComparison.OrdinalIgnoreCase)))
+        return Results.Conflict(new { message = "Application name already exists." });
+
+    var created = repo.CreateCustomApp(appName, req.Version ?? "1.0", req.DiscordWebhook ?? "");
+    return Results.Ok(created);
+});
+
+app.MapPut("/api/admin/apps/{id:long}", (HttpContext ctx, long id, UpdateAppRequest req) =>
+{
+    if (RequireAdmin(ctx) is null) return Results.Unauthorized();
+    var updated = repo.UpdateCustomApp(id, req);
+    return updated is null ? Results.NotFound(new { message = "Application not found." }) : Results.Ok(updated);
+});
+
+app.MapPost("/api/admin/apps/{id:long}/regenerate-secret", (HttpContext ctx, long id) =>
+{
+    if (RequireAdmin(ctx) is null) return Results.Unauthorized();
+    string? newSecret = repo.RegenerateCustomAppSecret(id);
+    return newSecret is null ? Results.NotFound() : Results.Ok(new { success = true, appSecret = newSecret });
+});
+
+app.MapDelete("/api/admin/apps/{id:long}", (HttpContext ctx, long id) =>
+{
+    if (RequireAdmin(ctx) is null) return Results.Unauthorized();
+    var existing = repo.GetCustomAppById(id);
+    if (existing is null) return Results.NotFound(new { message = "Application not found." });
+    if (existing.IsDefault) return Results.BadRequest(new { message = "Default primary application cannot be deleted." });
+    return repo.DeleteCustomApp(id) ? Results.Ok(new { success = true }) : Results.NotFound();
+});
+
+app.MapGet("/api/admin/resellers", (HttpContext ctx) =>
+{
+    if (RequireAdmin(ctx) is null) return Results.Unauthorized();
+    var resellers = repo.GetResellers().Select(r => new
+    {
+        r.Id,
+        r.Username,
+        r.AppId,
+        r.AppName,
+        r.Banned,
+        r.Note,
+        r.CreatedAt
+    });
+    return Results.Ok(resellers);
+});
+
+app.MapPost("/api/admin/resellers", (HttpContext ctx, CreateResellerRequest req) =>
+{
+    if (RequireAdmin(ctx) is null) return Results.Unauthorized();
+    string username = (req.Username ?? "").Trim();
+    string password = req.Password ?? "";
+    if (string.IsNullOrWhiteSpace(username) || username.Length < 2)
+        return Results.BadRequest(new { message = "Reseller username must be at least 2 characters." });
+    if (string.IsNullOrWhiteSpace(password) || password.Length < 4)
+        return Results.BadRequest(new { message = "Password must be at least 4 characters." });
+    if (string.Equals(username, repo.GetSettings().AdminUsername, StringComparison.OrdinalIgnoreCase) ||
+        repo.GetResellerByUsername(username) is not null)
+        return Results.Conflict(new { message = "Username already exists." });
+    if (repo.GetCustomAppById(req.AppId) is null)
+        return Results.BadRequest(new { message = "Selected application does not exist." });
+
+    var created = repo.CreateReseller(username, password, req.AppId, req.Note ?? "");
+    return Results.Ok(new
+    {
+        created.Id,
+        created.Username,
+        created.AppId,
+        created.AppName,
+        created.Banned,
+        created.Note,
+        created.CreatedAt
+    });
+});
+
+app.MapPut("/api/admin/resellers/{id:long}", (HttpContext ctx, long id, UpdateResellerRequest req) =>
+{
+    if (RequireAdmin(ctx) is null) return Results.Unauthorized();
+    if (req.AppId.HasValue && repo.GetCustomAppById(req.AppId.Value) is null)
+        return Results.BadRequest(new { message = "Selected application does not exist." });
+    var updated = repo.UpdateReseller(id, req);
+    return updated is null
+        ? Results.NotFound(new { message = "Reseller not found." })
+        : Results.Ok(new { updated.Id, updated.Username, updated.AppId, updated.AppName, updated.Banned, updated.Note, updated.CreatedAt });
+});
+
+app.MapDelete("/api/admin/resellers/{id:long}", (HttpContext ctx, long id) =>
+{
+    if (RequireAdmin(ctx) is null) return Results.Unauthorized();
+    return repo.DeleteReseller(id) ? Results.Ok(new { success = true }) : Results.NotFound();
+});
+
+app.MapGet("/api/admin/users", (HttpContext ctx, string? search, long? appId) =>
+{
+    var actor = RequireActor(ctx);
+    if (actor is null) return Results.Unauthorized();
+    long effectiveAppId = ResolveEffectiveAppId(actor.Value, appId);
+    var users = repo.GetUsers(search, effectiveAppId).Select(u => new
     {
         u.Id,
         u.Username,
@@ -978,24 +1162,28 @@ app.MapGet("/api/admin/users", (HttpContext ctx, string? search) =>
         u.Note,
         u.LastLoginAt,
         u.LastIp,
-        u.CreatedAt
+        u.CreatedAt,
+        u.AppId
     });
     return Results.Ok(users);
 });
 
 app.MapPost("/api/admin/users", (HttpContext ctx, CreateUserRequest req) =>
 {
-    if (RequireAdmin(ctx) is null) return Results.Unauthorized();
+    var actor = RequireActor(ctx);
+    if (actor is null) return Results.Unauthorized();
+    long effectiveAppId = ResolveEffectiveAppId(actor.Value, req.AppId);
     string username = (req.Username ?? "").Trim();
     string password = req.Password ?? "";
     if (string.IsNullOrWhiteSpace(username) || username.Length < 2)
         return Results.BadRequest(new { message = "Username must be at least 2 characters." });
     if (string.IsNullOrWhiteSpace(password) || password.Length < 3)
         return Results.BadRequest(new { message = "Password must be at least 3 characters." });
-    if (repo.GetUserByUsername(username) is not null)
-        return Results.Conflict(new { message = "Username already exists." });
+    if (repo.GetUserByUsername(username, effectiveAppId) is not null)
+        return Results.Conflict(new { message = "Username already exists in this application." });
 
-    var created = repo.CreateUser(username, password, req.Role ?? "client", req.DurationDays, req.HwidLock, req.Note ?? "", req.Hwid);
+    string requestedRole = actor.Value.Role == "admin" ? (req.Role ?? "client") : "client";
+    var created = repo.CreateUser(username, password, requestedRole, req.DurationDays, req.HwidLock, req.Note ?? "", req.Hwid, effectiveAppId);
     return Results.Ok(new
     {
         created.Id,
@@ -1008,14 +1196,21 @@ app.MapPost("/api/admin/users", (HttpContext ctx, CreateUserRequest req) =>
         created.Banned,
         created.BanReason,
         created.Note,
-        created.CreatedAt
+        created.CreatedAt,
+        created.AppId
     });
 });
 
 app.MapPut("/api/admin/users/{id:long}", (HttpContext ctx, long id, UpdateUserRequest req) =>
 {
-    if (RequireAdmin(ctx) is null) return Results.Unauthorized();
-    var updated = repo.UpdateUser(id, req);
+    var actor = RequireActor(ctx);
+    if (actor is null) return Results.Unauthorized();
+    var target = repo.GetUserById(id);
+    if (target is null) return Results.NotFound(new { message = "User not found." });
+    if (actor.Value.Role != "admin" && target.AppId != actor.Value.AppId) return ForbiddenResult();
+
+    var safeReq = actor.Value.Role == "admin" ? req : req with { Role = target.Role };
+    var updated = repo.UpdateUser(id, safeReq);
     if (updated is null) return Results.NotFound(new { message = "User not found." });
     return Results.Ok(new
     {
@@ -1031,26 +1226,37 @@ app.MapPut("/api/admin/users/{id:long}", (HttpContext ctx, long id, UpdateUserRe
         updated.Note,
         updated.LastLoginAt,
         updated.LastIp,
-        updated.CreatedAt
+        updated.CreatedAt,
+        updated.AppId
     });
 });
 
 app.MapPost("/api/admin/users/{id:long}/reset-hwid", (HttpContext ctx, long id) =>
 {
-    if (RequireAdmin(ctx) is null) return Results.Unauthorized();
+    var actor = RequireActor(ctx);
+    if (actor is null) return Results.Unauthorized();
+    var target = repo.GetUserById(id);
+    if (target is null) return Results.NotFound();
+    if (actor.Value.Role != "admin" && target.AppId != actor.Value.AppId) return ForbiddenResult();
     return repo.ResetUserHwid(id) ? Results.Ok(new { success = true }) : Results.NotFound();
 });
 
 app.MapDelete("/api/admin/users/{id:long}", (HttpContext ctx, long id) =>
 {
-    if (RequireAdmin(ctx) is null) return Results.Unauthorized();
+    var actor = RequireActor(ctx);
+    if (actor is null) return Results.Unauthorized();
+    var target = repo.GetUserById(id);
+    if (target is null) return Results.NotFound();
+    if (actor.Value.Role != "admin" && target.AppId != actor.Value.AppId) return ForbiddenResult();
     return repo.DeleteUser(id) ? Results.Ok(new { success = true }) : Results.NotFound();
 });
 
-app.MapGet("/api/admin/keys", (HttpContext ctx, string? search) =>
+app.MapGet("/api/admin/keys", (HttpContext ctx, string? search, long? appId) =>
 {
-    if (RequireAdmin(ctx) is null) return Results.Unauthorized();
-    var keys = repo.GetKeys(search).Select(k => new
+    var actor = RequireActor(ctx);
+    if (actor is null) return Results.Unauthorized();
+    long effectiveAppId = ResolveEffectiveAppId(actor.Value, appId);
+    var keys = repo.GetKeys(search, effectiveAppId).Select(k => new
     {
         k.Id,
         k.Key,
@@ -1066,40 +1272,58 @@ app.MapGet("/api/admin/keys", (HttpContext ctx, string? search) =>
         ExpiryText = k.Used ? FormatExpiryText(k.ExpiresAt) : (k.DurationDays <= 0 ? "Lifetime" : $"{k.DurationDays} Days"),
         k.Banned,
         k.Note,
-        k.CreatedAt
+        k.CreatedAt,
+        k.AppId
     });
     return Results.Ok(keys);
 });
 
 app.MapPost("/api/admin/keys/generate", (HttpContext ctx, GenerateKeysRequest req) =>
 {
-    if (RequireAdmin(ctx) is null) return Results.Unauthorized();
-    var keys = repo.GenerateKeys(req.Count <= 0 ? 1 : req.Count, req.Prefix ?? "ELYSIUM", req.Role ?? "client", req.DurationDays, req.HwidLock, req.Note ?? "", req.Hwid);
+    var actor = RequireActor(ctx);
+    if (actor is null) return Results.Unauthorized();
+    long effectiveAppId = ResolveEffectiveAppId(actor.Value, req.AppId);
+    string requestedRole = actor.Value.Role == "admin" ? (req.Role ?? "client") : "client";
+    var keys = repo.GenerateKeys(req.Count <= 0 ? 1 : req.Count, req.Prefix ?? "ELYSIUM", requestedRole, req.DurationDays, req.HwidLock, req.Note ?? "", req.Hwid, effectiveAppId);
     return Results.Ok(keys);
 });
 
 app.MapPost("/api/admin/keys/{id:long}/reset-hwid", (HttpContext ctx, long id) =>
 {
-    if (RequireAdmin(ctx) is null) return Results.Unauthorized();
+    var actor = RequireActor(ctx);
+    if (actor is null) return Results.Unauthorized();
+    var target = repo.GetKeyById(id);
+    if (target is null) return Results.NotFound();
+    if (actor.Value.Role != "admin" && target.AppId != actor.Value.AppId) return ForbiddenResult();
     return repo.ResetKeyHwid(id) ? Results.Ok(new { success = true }) : Results.NotFound();
 });
 
 app.MapPost("/api/admin/keys/{id:long}/ban", (HttpContext ctx, long id, bool banned) =>
 {
-    if (RequireAdmin(ctx) is null) return Results.Unauthorized();
+    var actor = RequireActor(ctx);
+    if (actor is null) return Results.Unauthorized();
+    var target = repo.GetKeyById(id);
+    if (target is null) return Results.NotFound();
+    if (actor.Value.Role != "admin" && target.AppId != actor.Value.AppId) return ForbiddenResult();
     return repo.SetKeyBanned(id, banned) ? Results.Ok(new { success = true }) : Results.NotFound();
 });
 
 app.MapDelete("/api/admin/keys/{id:long}", (HttpContext ctx, long id) =>
 {
-    if (RequireAdmin(ctx) is null) return Results.Unauthorized();
+    var actor = RequireActor(ctx);
+    if (actor is null) return Results.Unauthorized();
+    var target = repo.GetKeyById(id);
+    if (target is null) return Results.NotFound();
+    if (actor.Value.Role != "admin" && target.AppId != actor.Value.AppId) return ForbiddenResult();
     return repo.DeleteKey(id) ? Results.Ok(new { success = true }) : Results.NotFound();
 });
 
-app.MapGet("/api/admin/hwids", (HttpContext ctx, string? search) =>
+app.MapGet("/api/admin/hwids", (HttpContext ctx, string? search, long? appId) =>
 {
-    if (RequireAdmin(ctx) is null) return Results.Unauthorized();
-    var entries = repo.GetHwidEntries(search).Select(h => new
+    var actor = RequireActor(ctx);
+    if (actor is null) return Results.Unauthorized();
+    long effectiveAppId = ResolveEffectiveAppId(actor.Value, appId);
+    var entries = repo.GetHwidEntries(search, effectiveAppId).Select(h => new
     {
         h.Id,
         h.Hwid,
@@ -1114,7 +1338,8 @@ app.MapGet("/api/admin/hwids", (HttpContext ctx, string? search) =>
         h.CreatedAt,
         h.ShadowBanned,
         HasProof = !string.IsNullOrEmpty(h.HwProof),
-        DeviceAssurance = repo.GetDeviceByHwid(h.Hwid)?.Assurance ?? "unbound"
+        DeviceAssurance = repo.GetDeviceByHwid(h.Hwid)?.Assurance ?? "unbound",
+        h.AppId
     });
     return Results.Ok(entries);
 });
@@ -1133,14 +1358,17 @@ app.MapGet("/api/admin/watermarks", (HttpContext ctx, string? q) =>
 
 app.MapPost("/api/admin/hwids", (HttpContext ctx, CreateHwidRequest req) =>
 {
-    if (RequireAdmin(ctx) is null) return Results.Unauthorized();
+    var actor = RequireActor(ctx);
+    if (actor is null) return Results.Unauthorized();
+    long effectiveAppId = ResolveEffectiveAppId(actor.Value, req.AppId);
     string hwid = (req.Hwid ?? "").Trim();
     if (string.IsNullOrWhiteSpace(hwid) || hwid.Length < 3)
         return Results.BadRequest(new { message = "HWID must be at least 3 characters." });
-    if (repo.GetHwidEntryByValue(hwid) is not null)
-        return Results.Conflict(new { message = "HWID already exists." });
+    if (repo.GetHwidEntryByValue(hwid, effectiveAppId) is not null)
+        return Results.Conflict(new { message = "HWID already exists in this application." });
 
-    var created = repo.CreateHwidEntry(hwid, req.Role ?? "client", req.DurationDays, req.Note ?? "");
+    string requestedRole = actor.Value.Role == "admin" ? (req.Role ?? "client") : "client";
+    var created = repo.CreateHwidEntry(hwid, requestedRole, req.DurationDays, req.Note ?? "", effectiveAppId);
     return Results.Ok(new
     {
         created.Id,
@@ -1153,20 +1381,27 @@ app.MapPost("/api/admin/hwids", (HttpContext ctx, CreateHwidRequest req) =>
         created.Note,
         created.LastLoginAt,
         created.LastIp,
-        created.CreatedAt
+        created.CreatedAt,
+        created.AppId
     });
 });
 
 app.MapPut("/api/admin/hwids/{id:long}", (HttpContext ctx, long id, UpdateHwidRequest req) =>
 {
-    if (RequireAdmin(ctx) is null) return Results.Unauthorized();
+    var actor = RequireActor(ctx);
+    if (actor is null) return Results.Unauthorized();
+    var target = repo.GetHwidEntryById(id);
+    if (target is null) return Results.NotFound(new { message = "HWID entry not found." });
+    if (actor.Value.Role != "admin" && target.AppId != actor.Value.AppId) return ForbiddenResult();
+
     if (!string.IsNullOrWhiteSpace(req.Hwid))
     {
-        var dup = repo.GetHwidEntryByValue(req.Hwid);
+        var dup = repo.GetHwidEntryByValue(req.Hwid, target.AppId);
         if (dup is not null && dup.Id != id)
-            return Results.Conflict(new { message = "Another entry already uses that HWID." });
+            return Results.Conflict(new { message = "Another entry already uses that HWID in this application." });
     }
-    var updated = repo.UpdateHwidEntry(id, req);
+    var safeReq = actor.Value.Role == "admin" ? req : req with { Role = target.Role, ShadowBanned = target.ShadowBanned };
+    var updated = repo.UpdateHwidEntry(id, safeReq);
     if (updated is null) return Results.NotFound(new { message = "HWID entry not found." });
     return Results.Ok(new
     {
@@ -1180,13 +1415,18 @@ app.MapPut("/api/admin/hwids/{id:long}", (HttpContext ctx, long id, UpdateHwidRe
         updated.Note,
         updated.LastLoginAt,
         updated.LastIp,
-        updated.CreatedAt
+        updated.CreatedAt,
+        updated.AppId
     });
 });
 
 app.MapDelete("/api/admin/hwids/{id:long}", (HttpContext ctx, long id) =>
 {
-    if (RequireAdmin(ctx) is null) return Results.Unauthorized();
+    var actor = RequireActor(ctx);
+    if (actor is null) return Results.Unauthorized();
+    var target = repo.GetHwidEntryById(id);
+    if (target is null) return Results.NotFound();
+    if (actor.Value.Role != "admin" && target.AppId != actor.Value.AppId) return ForbiddenResult();
     return repo.DeleteHwidEntry(id) ? Results.Ok(new { success = true }) : Results.NotFound();
 });
 
@@ -1196,16 +1436,17 @@ app.MapGet("/api/admin/blocked-hwids", (HttpContext ctx, string? search) =>
     return Results.Ok(repo.GetBlockedHwids(search));
 });
 
-app.MapPost("/api/admin/blocked-hwids/{id:long}/unblock", (HttpContext ctx, long id, bool? append) =>
+app.MapPost("/api/admin/blocked-hwids/{id:long}/unblock", (HttpContext ctx, long id, bool? append, long? appId) =>
 {
     string? admin = RequireAdmin(ctx);
     if (admin is null) return Results.Unauthorized();
-    var unblocked = repo.UnblockHwid(id, append == true);
+    long targetAppId = appId.HasValue && appId.Value > 0 ? appId.Value : (repo.GetCustomApps().FirstOrDefault()?.Id ?? 1);
+    var unblocked = repo.UnblockHwid(id, append == true, targetAppId);
     if (unblocked is null) return Results.NotFound(new { message = "Blocked HWID record not found." });
     string actionMsg = append == true
         ? $"HWID unblocked & appended by {admin}"
         : $"HWID unblocked by {admin}";
-    LogAndNotify("hwid-unblock", admin, true, actionMsg, GetClientIp(ctx), unblocked.Hwid, repo.GetSettings().DiscordWebhook);
+    LogAndNotify("hwid-unblock", admin, true, actionMsg, GetClientIp(ctx), unblocked.Hwid, repo.GetSettings().DiscordWebhook, targetAppId);
     return Results.Ok(new { success = true, unblocked.Hwid });
 });
 
@@ -1216,10 +1457,14 @@ app.MapPut("/api/admin/settings/hwid-policy", (HttpContext ctx, UpdateHwidPolicy
     return Results.Ok(new { success = true });
 });
 
-app.MapGet("/api/admin/logs", (HttpContext ctx, int? limit) =>
+app.MapGet("/api/admin/logs", (HttpContext ctx, int? limit, long? appId) =>
 {
-    if (RequireAdmin(ctx) is null) return Results.Unauthorized();
-    return Results.Ok(repo.GetLogs(limit ?? 150));
+    var actor = RequireActor(ctx);
+    if (actor is null) return Results.Unauthorized();
+    long? effectiveAppId = actor.Value.Role == "admin"
+        ? (appId.HasValue && appId.Value > 0 ? appId.Value : null)
+        : actor.Value.AppId;
+    return Results.Ok(repo.GetLogs(limit ?? 150, effectiveAppId));
 });
 
 app.MapDelete("/api/admin/logs", (HttpContext ctx) =>
@@ -1268,7 +1513,7 @@ app.Run();
 // Helpers
 // ---------------------------------------------------------------------------
 
-string? RequireAdmin(HttpContext ctx)
+(string Subject, string Role, long AppId)? RequireActor(HttpContext ctx)
 {
     var settings = repo.GetSettings();
     string? authHeader = ctx.Request.Headers.Authorization.FirstOrDefault();
@@ -1276,12 +1521,28 @@ string? RequireAdmin(HttpContext ctx)
     if (!string.IsNullOrWhiteSpace(authHeader) && authHeader.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase))
         token = authHeader["Bearer ".Length..].Trim();
     token ??= ctx.Request.Cookies["elysiumx_admin_token"];
-    return SecurityHelper.ValidateAdminToken(token, settings.TokenSecret);
+    return SecurityHelper.ValidateScopedToken(token, settings.TokenSecret);
 }
 
-void LogAndNotify(string action, string user, bool success, string msg, string ip, string hwid, string webhookUrl)
+string? RequireAdmin(HttpContext ctx)
 {
-    bgWriteQueue.Writer.TryWrite(() => repo.AddLog(user, action, success, msg, ip, hwid));
+    var actor = RequireActor(ctx);
+    return actor is { Role: "admin" } ? actor.Value.Subject : null;
+}
+
+IResult ForbiddenResult(string msg = "Forbidden: item belongs to another application.") =>
+    Results.Json(new { message = msg }, statusCode: 403);
+
+long ResolveEffectiveAppId((string Subject, string Role, long AppId) actor, long? requestedAppId)
+{
+    if (actor.Role != "admin") return actor.AppId;
+    if (requestedAppId.HasValue && requestedAppId.Value > 0) return requestedAppId.Value;
+    return repo.GetCustomApps().FirstOrDefault()?.Id ?? 1;
+}
+
+void LogAndNotify(string action, string user, bool success, string msg, string ip, string hwid, string webhookUrl, long appId = 1)
+{
+    bgWriteQueue.Writer.TryWrite(() => repo.AddLog(user, action, success, msg, ip, hwid, appId));
     webhook.SendLoginEvent(webhookUrl, success ? $"ElysiumX | Auth • {action.ToUpperInvariant()} Success" : $"ElysiumX | Auth • {action.ToUpperInvariant()} Failed", user, action, success, msg, ip, hwid);
 }
 
@@ -1307,9 +1568,9 @@ void BlockRejectedHwid(string hwid, string reason, string attemptedUser, string 
     repo.BlockHwid(hwid, reason, attemptedUser, ip);
 }
 
-(bool Ok, string Error, bool SelfDelete, bool Appended, HwidEntry? Entry) VerifyLoginHwidPolicy(string hwid, AppSettings settings, long now)
+(bool Ok, string Error, bool SelfDelete, bool Appended, HwidEntry? Entry) VerifyLoginHwidPolicy(string hwid, AppSettings settings, long appId, long now)
 {
-    var wlCheck = EvaluateHwidAccess(hwid, settings, now);
+    var wlCheck = EvaluateHwidAccess(hwid, settings, appId, now);
     return (wlCheck.Ok, wlCheck.Error, wlCheck.SelfDelete || !wlCheck.Ok, wlCheck.Ok, wlCheck.Entry);
 }
 
@@ -1406,7 +1667,7 @@ void BlockRejectedHwid(string hwid, string reason, string attemptedUser, string 
     }
 }
 
-(bool Ok, string Error, bool SelfDelete, HwidEntry? Entry, bool Blocked) EvaluateHwidAccess(string hwid, AppSettings settings, long now)
+(bool Ok, string Error, bool SelfDelete, HwidEntry? Entry, bool Blocked) EvaluateHwidAccess(string hwid, AppSettings settings, long appId, long now)
 {
     if (string.IsNullOrWhiteSpace(hwid))
         return (false, "Hardware ID is required.", true, null, false);
@@ -1415,7 +1676,7 @@ void BlockRejectedHwid(string hwid, string reason, string attemptedUser, string 
     if (blocked is not null)
         return (false, $"HWID is blocked ({blocked.Reason}). Unblock it only from the website.", true, null, true);
 
-    var entry = repo.GetHwidEntryByValue(hwid);
+    var entry = repo.GetHwidEntryByValue(hwid, appId);
     if (entry is null)
         return (false, "HWID is not appended/authorized.", true, null, false);
 
@@ -1431,38 +1692,47 @@ void BlockRejectedHwid(string hwid, string reason, string attemptedUser, string 
     return (true, "", false, entry, false);
 }
 
-static (bool Ok, string Error) ValidateApp(AppSettings settings, string? name, string? ownerId, string? secret, string? version)
+(bool Ok, string Error, CustomApp? App) ResolveAndValidateApp(AppSettings settings, string? name, string? ownerId, string? secret, string? version)
 {
-    if (!string.Equals((name ?? "").Trim(), settings.AppName, StringComparison.Ordinal) ||
-        !string.Equals((ownerId ?? "").Trim(), settings.OwnerId, StringComparison.Ordinal))
+    string cleanName = (name ?? "").Trim();
+    string cleanOwner = (ownerId ?? "").Trim();
+
+    var custom = repo.ResolveCustomApp(cleanName, cleanOwner);
+    if (custom is null &&
+        string.Equals(cleanName, settings.AppName, StringComparison.Ordinal) &&
+        string.Equals(cleanOwner, settings.OwnerId, StringComparison.Ordinal))
     {
-        return (false, "Invalid application credentials.");
+        custom = repo.GetCustomApps().FirstOrDefault(a => a.IsDefault)
+            ?? new CustomApp(1, settings.AppName, settings.OwnerId, settings.AppSecret, settings.Version, settings.MaintenanceMode, settings.MaintenanceMessage, settings.DiscordWebhook, true, 0);
     }
+
+    if (custom is null)
+        return (false, "Invalid application credentials.", null);
 
     // Reject the leaked legacy shared secret if an outdated or fake script tries replaying it.
     string trimmedSecret = (secret ?? "").Trim();
     if (!string.IsNullOrEmpty(trimmedSecret) &&
         string.Equals(trimmedSecret, "fb851f2397b84fa5774b591c6860c12f473a746735781385", StringComparison.OrdinalIgnoreCase))
     {
-        return (false, "Client build outdated. Please download latest version.");
+        return (false, "Client build outdated. Please download latest version.", null);
     }
 
-    if (settings.MaintenanceMode)
+    if (settings.MaintenanceMode || custom.MaintenanceMode)
     {
-        string msg = string.IsNullOrWhiteSpace(settings.MaintenanceMessage)
-            ? "Application is currently under maintenance."
-            : settings.MaintenanceMessage;
-        return (false, msg);
+        string msg = !string.IsNullOrWhiteSpace(custom.MaintenanceMessage)
+            ? custom.MaintenanceMessage
+            : (string.IsNullOrWhiteSpace(settings.MaintenanceMessage) ? "Application is currently under maintenance." : settings.MaintenanceMessage);
+        return (false, msg, null);
     }
 
-    if (!string.IsNullOrWhiteSpace(settings.Version) &&
+    if (!string.IsNullOrWhiteSpace(custom.Version) &&
         !string.IsNullOrWhiteSpace(version) &&
-        !string.Equals(version.Trim(), settings.Version.Trim(), StringComparison.OrdinalIgnoreCase))
+        !string.Equals(version.Trim(), custom.Version.Trim(), StringComparison.OrdinalIgnoreCase))
     {
-        return (false, $"Outdated client version ({version}). Please update to v{settings.Version}.");
+        return (false, $"Outdated client version ({version}). Please update to v{custom.Version}.", null);
     }
 
-    return (true, "");
+    return (true, "", custom);
 }
 
 static string GetClientIp(HttpContext ctx)
@@ -1551,7 +1821,7 @@ object SignSimpleFailure(
 }
 
 object BuildSignedAuthSuccess(
-    string route, AppSettings settings, string hwid, string hwProof, string username, string role, bool isAdmin,
+    string route, CustomApp clientApp, string hwid, string hwProof, string username, string role, bool isAdmin,
     string expiryText, long expiryUnix, string? clientPubB64, string? nonce, long now, string ip,
     string message, string? existingSessionId = null, bool shadowBan = false)
 {
@@ -1568,7 +1838,7 @@ object BuildSignedAuthSuccess(
     }
 
     if (string.IsNullOrWhiteSpace(existingSessionId))
-        repo.CreateSession(sessionId, username, role, hwid, now, sessionExp, ip, hwProof);
+        repo.CreateSession(sessionId, username, role, hwid, now, sessionExp, ip, hwProof, "", clientApp.Id);
 
     string sig = SignClientResponseEcdsa(
         serverSigningKey, route, true, true, true, hwid, hwProof, isAdmin, expiryText, username,
@@ -1578,8 +1848,8 @@ object BuildSignedAuthSuccess(
     {
         success = true,
         message,
-        appName = settings.AppName,
-        version = settings.Version,
+        appName = clientApp.AppName,
+        version = clientApp.Version,
         username,
         role,
         isAdmin,

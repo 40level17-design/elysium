@@ -64,12 +64,13 @@
 
       <div class="topbar-center hide-md">
         <button class="top-link active" data-tab="overview">Dashboard</button>
+        <button class="top-link admin-only" data-tab="custom-clients">Custom Clients</button>
         <button class="top-link" data-tab="users">Users</button>
         <button class="top-link" data-tab="keys">Licenses</button>
         <button class="top-link" data-tab="hwids">HWIDs</button>
-        <button class="top-link" data-tab="blocked-hwids">Blocked HWIDs</button>
+        <button class="top-link admin-only" data-tab="blocked-hwids">Blocked HWIDs</button>
         <button class="top-link" data-tab="logs">Logs</button>
-        <button class="top-link" data-tab="settings">Settings</button>
+        <button class="top-link admin-only" data-tab="settings">Settings</button>
       </div>
 
       <div class="topbar-right">
@@ -84,10 +85,11 @@
         <button id="quick-create-user" class="btn btn-primary btn-sm hide-sm">+ User</button>
         <button id="quick-gen-keys" class="btn btn-outline btn-sm hide-sm">+ Keys</button>
         <button id="quick-add-hwid" class="btn btn-outline btn-sm hide-sm">+ HWID</button>
+        <button class="top-link mobile-quick-link mobile-only admin-only" data-tab="custom-clients">Clients</button>
         <button class="top-link mobile-quick-link mobile-only" data-tab="users">Users</button>
         <button class="top-link mobile-quick-link mobile-only" data-tab="keys">Keys</button>
         <button class="top-link mobile-quick-link mobile-only" data-tab="hwids">HWIDs</button>
-        <button class="top-link mobile-quick-link mobile-only" data-tab="blocked-hwids">Blocked</button>
+        <button class="top-link mobile-quick-link mobile-only admin-only" data-tab="blocked-hwids">Blocked</button>
         <button id="open-drawer-btn" class="hamburger-btn mobile-only" aria-label="Open menu">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>
         </button>
@@ -111,6 +113,11 @@
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><rect x="3" y="3" width="7" height="9" rx="1"/><rect x="14" y="3" width="7" height="5" rx="1"/><rect x="14" y="12" width="7" height="9" rx="1"/><rect x="3" y="16" width="7" height="5" rx="1"/></svg>
               <span>Dashboard</span>
             </button>
+            <button class="nav-item admin-only" data-tab="custom-clients">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><path d="M12 2L2 7l10 5 10-5-10-5z"/><path d="M2 17l10 5 10-5"/><path d="M2 12l10 5 10-5"/></svg>
+              <span>Custom Clients</span>
+              <span id="nav-apps-count" class="nav-badge">0</span>
+            </button>
             <button class="nav-item" data-tab="users">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75"/></svg>
               <span>Users</span>
@@ -126,7 +133,7 @@
               <span>HWID Access</span>
               <span id="nav-hwids-count" class="nav-badge">0</span>
             </button>
-            <button class="nav-item" data-tab="blocked-hwids">
+            <button class="nav-item admin-only" data-tab="blocked-hwids">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><circle cx="12" cy="12" r="9"/><line x1="5.6" y1="5.6" x2="18.4" y2="18.4"/></svg>
               <span>Blocked HWIDs</span>
               <span id="nav-blocked-count" class="nav-badge">0</span>
@@ -137,9 +144,9 @@
             </button>
           </div>
 
-          <div class="nav-heading" style="margin-top:16px;">ACCOUNT</div>
-          <div class="nav-group">
-            <button class="nav-item" data-tab="settings">
+          <div class="nav-heading admin-only" style="margin-top:16px;">ACCOUNT</div>
+          <div class="nav-group admin-only">
+            <button class="nav-item admin-only" data-tab="settings">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
               <span>Settings</span>
             </button>
@@ -151,7 +158,7 @@
             <div id="admin-avatar" class="avatar">A</div>
             <div class="user-chip-info">
               <div id="admin-name-label" class="user-chip-name">admin</div>
-              <div class="muted text-xs">Administrator</div>
+              <div id="actor-role-label" class="muted text-xs">Administrator</div>
             </div>
           </div>
           <div class="sidebar-stat-row">
@@ -242,11 +249,11 @@
             </div>
 
             <div class="panel-grid">
-              <div class="panel">
+              <div id="overview-app-panel" class="panel reseller-only hidden">
                 <div class="panel-head">
                   <div>
                     <h2>Application Credentials</h2>
-                    <p class="muted text-xs">Used by your C# client to authenticate</p>
+                    <p class="muted text-xs">Assigned Custom Client credentials for your builds</p>
                   </div>
                   <div class="seg-tabs" id="snippet-tabs">
                     <button class="seg active" data-lang="creds">Keys</button>
@@ -302,7 +309,32 @@
                 </div>
               </div>
 
-              <div class="panel">
+              <div id="overview-security-panel" class="panel admin-only">
+                <div class="panel-head">
+                  <div>
+                    <h2>Security &amp; Reseller Control</h2>
+                    <p class="muted text-xs">Manage blocked HWIDs globally or create Custom Client applications &amp; resellers.</p>
+                  </div>
+                </div>
+                <div class="kv-list">
+                  <div class="kv-row">
+                    <span class="kv-k">Blocked HWIDs</span>
+                    <div class="kv-v">
+                      <code id="ov-blocked-num">0</code>
+                      <button class="btn btn-outline btn-xs" data-goto="blocked-hwids">Manage Blocked →</button>
+                    </div>
+                  </div>
+                  <div class="kv-row">
+                    <span class="kv-k">Custom Clients</span>
+                    <div class="kv-v">
+                      <code id="ov-apps-num">1</code>
+                      <button class="btn btn-primary btn-xs" data-goto="custom-clients">Open Custom Clients →</button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <div class="panel admin-only">
                 <div class="panel-head">
                   <div>
                     <h2>Authentication Stream</h2>
@@ -316,14 +348,75 @@
             </div>
           </section>
 
+          <!-- CUSTOM CLIENTS (Admin Only) -->
+          <section id="tab-custom-clients" class="tab-panel admin-only">
+            <div class="section-header">
+              <div>
+                <h1 class="section-title">Custom Clients</h1>
+                <p class="section-sub">Create isolated client applications and assign reseller accounts per application.</p>
+              </div>
+              <div class="btn-group">
+                <button id="btn-new-reseller" class="btn btn-outline btn-sm">+ Create Reseller</button>
+                <button id="btn-new-app" class="btn btn-primary btn-sm">+ Create Application</button>
+              </div>
+            </div>
+
+            <div class="panel flush" style="margin-bottom:20px;">
+              <div class="table-scroll">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>Application</th>
+                      <th>Owner ID</th>
+                      <th>App Secret</th>
+                      <th>Version</th>
+                      <th>Status</th>
+                      <th>Users / Keys / HWIDs</th>
+                      <th class="text-right">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody id="apps-tbody"></tbody>
+                </table>
+              </div>
+            </div>
+
+            <div class="section-header" style="margin-top:8px;">
+              <div>
+                <h2 class="section-title" style="font-size:1.1rem;">Resellers</h2>
+                <p class="section-sub">Each reseller logs into their assigned application and sees only users/keys/HWIDs created there.</p>
+              </div>
+            </div>
+
+            <div class="panel flush">
+              <div class="table-scroll">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>Reseller Username</th>
+                      <th>Assigned Application</th>
+                      <th>Status</th>
+                      <th>Note</th>
+                      <th>Created</th>
+                      <th class="text-right">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody id="resellers-tbody"></tbody>
+                </table>
+              </div>
+            </div>
+          </section>
+
           <!-- USERS -->
           <section id="tab-users" class="tab-panel">
             <div class="section-header">
               <div>
                 <h1 class="section-title">Your Users</h1>
-                <p class="section-sub">Manage client accounts, subscriptions, roles, and HWID bindings.</p>
+                <p class="section-sub">Showing only users belonging to the selected application.</p>
               </div>
-              <button id="btn-new-user" class="btn btn-primary btn-sm">+ Create User</button>
+              <div class="btn-group">
+                <select id="users-app-select" class="app-scope-select" aria-label="Select application"></select>
+                <button id="btn-new-user" class="btn btn-primary btn-sm">+ Create User</button>
+              </div>
             </div>
 
             <div class="filter-toolbar">
@@ -365,6 +458,7 @@
                 <p class="section-sub">Generate, filter, copy, and manage activation keys.</p>
               </div>
               <div class="btn-group">
+                <select id="keys-app-select" class="app-scope-select" aria-label="Select application"></select>
                 <button id="export-keys-btn" class="btn btn-outline btn-sm">Export Unused</button>
                 <button id="btn-gen-keys" class="btn btn-primary btn-sm">+ Generate Keys</button>
               </div>
@@ -405,12 +499,15 @@
             <div class="section-header">
               <div>
                 <h1 class="section-title">HWID Access</h1>
-                <p class="section-sub">Authorize specific PC HWIDs for login and auto-delete unauthorized clients.</p>
+                <p class="section-sub">Authorize specific PC HWIDs for the selected application.</p>
               </div>
-              <button id="btn-add-hwid" class="btn btn-primary btn-sm">+ Add HWID</button>
+              <div class="btn-group">
+                <select id="hwids-app-select" class="app-scope-select" aria-label="Select application"></select>
+                <button id="btn-add-hwid" class="btn btn-primary btn-sm">+ Add HWID</button>
+              </div>
             </div>
 
-            <div class="panel stack" style="margin-bottom:12px;">
+            <div class="panel stack admin-only" style="margin-bottom:12px;">
               <div class="panel-head" style="margin-bottom:0;">
                 <div>
                   <h2>HWID Enforcement Policy</h2>
@@ -508,8 +605,9 @@
                 <p class="section-sub">Complete history of client logins, key activations, and errors.</p>
               </div>
               <div class="btn-group">
+                <select id="logs-app-select" class="app-scope-select admin-only" title="Filter by Application"></select>
                 <button id="refresh-logs-btn" class="btn btn-outline btn-sm">Refresh</button>
-                <button id="clear-logs-btn" class="btn btn-danger btn-sm">Clear All</button>
+                <button id="clear-logs-btn" class="btn btn-danger btn-sm admin-only">Clear All</button>
               </div>
             </div>
 
@@ -537,7 +635,7 @@
               </div>
             </div>
 
-            <div class="section-header" style="margin-top:26px;">
+            <div class="section-header admin-only" style="margin-top:26px;">
               <div>
                 <h2 class="section-title" style="font-size:1.1rem;">.so Watermark Leak Tracer</h2>
                 <p class="section-sub">Trace a leaked .so ELF back to the exact user/HWID via SHA-256 or 64-hex EXWM canary.</p>
@@ -547,12 +645,12 @@
               </div>
             </div>
 
-            <div class="filter-toolbar">
+            <div class="filter-toolbar admin-only">
               <div class="muted text-xs">Per-session EXWM 32-byte canary embedded inside delivered ELF payloads</div>
               <input id="watermark-search" class="search-input" type="search" placeholder="Search canary hex, ELF SHA256, user, HWID..." />
             </div>
 
-            <div class="panel flush">
+            <div class="panel flush admin-only">
               <div class="table-scroll">
                 <table class="data-table">
                   <thead>
@@ -570,7 +668,7 @@
               </div>
             </div>
 
-            <div class="section-header" style="margin-top:26px;">
+            <div class="section-header admin-only" style="margin-top:26px;">
               <div>
                 <h2 class="section-title" style="font-size:1.1rem;">Tamper Telemetry</h2>
                 <p class="section-sub">Signed runtime shield tamper alerts (JIT mismatch, ntdll hooks, HW breakpoints, debuggers).</p>
@@ -580,7 +678,7 @@
               </div>
             </div>
 
-            <div class="panel flush">
+            <div class="panel flush admin-only">
               <div class="table-scroll">
                 <table class="data-table">
                   <thead>
@@ -701,6 +799,6 @@
     </div>
   </div>
 
-  <script src="/app.js?v=7"></script>
+  <script src="/app.js?v=9"></script>
 </body>
 </html>

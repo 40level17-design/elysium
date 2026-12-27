@@ -18,6 +18,30 @@ public sealed record AppSettings(
     long UpdatedAt
 );
 
+public sealed record CustomApp(
+    long Id,
+    string AppName,
+    string OwnerId,
+    string AppSecret,
+    string Version,
+    bool MaintenanceMode,
+    string MaintenanceMessage,
+    string DiscordWebhook,
+    bool IsDefault,
+    long CreatedAt
+);
+
+public sealed record ResellerAccount(
+    long Id,
+    string Username,
+    string PasswordHash,
+    long AppId,
+    string AppName,
+    bool Banned,
+    string Note,
+    long CreatedAt
+);
+
 public sealed record AuthUser(
     long Id,
     string Username,
@@ -31,7 +55,8 @@ public sealed record AuthUser(
     string Note,
     long? LastLoginAt,
     string LastIp,
-    long CreatedAt
+    long CreatedAt,
+    long AppId = 1
 );
 
 public sealed record LicenseKey(
@@ -47,7 +72,8 @@ public sealed record LicenseKey(
     long? ExpiresAt,
     bool Banned,
     string Note,
-    long CreatedAt
+    long CreatedAt,
+    long AppId = 1
 );
 
 public sealed record HwidEntry(
@@ -62,7 +88,8 @@ public sealed record HwidEntry(
     string LastIp,
     long CreatedAt,
     string HwProof = "",
-    bool ShadowBanned = false
+    bool ShadowBanned = false,
+    long AppId = 1
 );
 
 public sealed record BlockedHwid(
@@ -87,7 +114,8 @@ public sealed record AuthSession(
     long LastSeenAt,
     string LastIp,
     string HwProof = "",
-    string ManifestHash = ""
+    string ManifestHash = "",
+    long AppId = 1
 );
 
 public sealed record DeviceKey(
@@ -129,7 +157,8 @@ public sealed record AuthLog(
     string Message,
     string Ip,
     string Hwid,
-    long CreatedAt
+    long CreatedAt,
+    long AppId = 1
 );
 
 public sealed record DashboardStats(
@@ -185,10 +214,14 @@ public sealed record ClientAuditRequest(
 
 // Admin API DTOs
 public sealed record AdminLoginRequest(string? Username, string? Password);
-public sealed record CreateUserRequest(string? Username, string? Password, string? Role, int DurationDays, bool HwidLock, string? Note, string? Hwid = null);
+public sealed record CreateUserRequest(string? Username, string? Password, string? Role, int DurationDays, bool HwidLock, string? Note, string? Hwid = null, long? AppId = null);
 public sealed record UpdateUserRequest(string? Password, string? Role, long? ExpiresAt, int? AddDays, bool? MakeLifetime, bool? HwidLock, bool? Banned, string? BanReason, string? Note, string? Hwid = null);
-public sealed record GenerateKeysRequest(int Count, string? Prefix, string? Role, int DurationDays, bool HwidLock, string? Note, string? Hwid = null);
-public sealed record CreateHwidRequest(string? Hwid, string? Role, int DurationDays, string? Note);
+public sealed record GenerateKeysRequest(int Count, string? Prefix, string? Role, int DurationDays, bool HwidLock, string? Note, string? Hwid = null, long? AppId = null);
+public sealed record CreateHwidRequest(string? Hwid, string? Role, int DurationDays, string? Note, long? AppId = null);
+public sealed record CreateAppRequest(string? AppName, string? Version, string? DiscordWebhook = null);
+public sealed record UpdateAppRequest(string? AppName, string? Version, bool? MaintenanceMode, string? MaintenanceMessage, string? DiscordWebhook);
+public sealed record CreateResellerRequest(string? Username, string? Password, long AppId, string? Note);
+public sealed record UpdateResellerRequest(string? Password, long? AppId, bool? Banned, string? Note);
 public sealed record UpdateHwidRequest(string? Hwid, string? Role, long? ExpiresAt, int? AddDays, bool? MakeLifetime, bool? Banned, string? BanReason, string? Note, bool? ResetProof = null, bool? ShadowBanned = null, bool? ResetDevice = null);
 public sealed record UpdateSettingsRequest(
     string? AppName,
