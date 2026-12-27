@@ -261,6 +261,19 @@ public sealed class AuthRepository
         EnsureColumn(conn, "hwid_entries", "app_id", "BIGINT NOT NULL DEFAULT 1");
         EnsureColumn(conn, "auth_sessions", "app_id", "BIGINT NOT NULL DEFAULT 1");
         EnsureColumn(conn, "auth_logs", "app_id", "BIGINT NOT NULL DEFAULT 1");
+        EnsureColumn(conn, "custom_apps", "owner_id", "TEXT NOT NULL DEFAULT ''");
+        EnsureColumn(conn, "custom_apps", "app_secret", "TEXT NOT NULL DEFAULT ''");
+        EnsureColumn(conn, "custom_apps", "version", "TEXT NOT NULL DEFAULT '1.0'");
+        EnsureColumn(conn, "custom_apps", "maintenance_mode", "INTEGER NOT NULL DEFAULT 0");
+        EnsureColumn(conn, "custom_apps", "maintenance_message", "TEXT NOT NULL DEFAULT ''");
+        EnsureColumn(conn, "custom_apps", "discord_webhook", "TEXT NOT NULL DEFAULT ''");
+        EnsureColumn(conn, "custom_apps", "is_default", "INTEGER NOT NULL DEFAULT 0");
+        EnsureColumn(conn, "custom_apps", "created_at", "BIGINT NOT NULL DEFAULT 0");
+        EnsureColumn(conn, "resellers", "password_hash", "TEXT NOT NULL DEFAULT ''");
+        EnsureColumn(conn, "resellers", "app_id", "BIGINT NOT NULL DEFAULT 1");
+        EnsureColumn(conn, "resellers", "banned", "INTEGER NOT NULL DEFAULT 0");
+        EnsureColumn(conn, "resellers", "note", "TEXT NOT NULL DEFAULT ''");
+        EnsureColumn(conn, "resellers", "created_at", "BIGINT NOT NULL DEFAULT 0");
 
         if (_isPostgres)
         {
@@ -271,6 +284,28 @@ public sealed class AuthRepository
                     ALTER TABLE hwid_entries DROP CONSTRAINT IF EXISTS hwid_entries_hwid_key;
                     CREATE UNIQUE INDEX IF NOT EXISTS idx_auth_users_app_username ON auth_users (app_id, LOWER(username));
                     CREATE UNIQUE INDEX IF NOT EXISTS idx_hwid_entries_app_hwid ON hwid_entries (app_id, LOWER(hwid));
+                    DO $$
+                    DECLARE r RECORD;
+                    BEGIN
+                        IF EXISTS (
+                            SELECT 1 FROM information_schema.columns
+                            WHERE table_schema = 'public' AND table_name = 'resellers' AND column_name = 'banned' AND data_type = 'boolean'
+                        ) THEN
+                            ALTER TABLE resellers ALTER COLUMN banned DROP DEFAULT;
+                            ALTER TABLE resellers ALTER COLUMN banned TYPE INTEGER USING (CASE WHEN banned THEN 1 ELSE 0 END);
+                            ALTER TABLE resellers ALTER COLUMN banned SET DEFAULT 0;
+                        END IF;
+                        FOR r IN
+                            SELECT column_name
+                            FROM information_schema.columns
+                            WHERE table_schema = 'public'
+                              AND table_name = 'resellers'
+                              AND is_nullable = 'NO'
+                              AND column_name NOT IN ('id', 'username', 'password_hash', 'app_id', 'banned', 'note', 'created_at')
+                        LOOP
+                            EXECUTE format('ALTER TABLE resellers ALTER COLUMN %I DROP NOT NULL', r.column_name);
+                        END LOOP;
+                    END $$;
                 ");
             }
             catch { }
@@ -1655,15 +1690,21 @@ public sealed class AuthRepository
     private static ResellerAccount ReadReseller(DbDataReader r)
     {
         int appNameOrd = r.GetOrdinal("app_name");
+        int passOrd = r.GetOrdinal("password_hash");
+        int appIdOrd = r.GetOrdinal("app_id");
+        int bannedOrd = r.GetOrdinal("banned");
+        int noteOrd = r.GetOrdinal("note");
+        int createdOrd = r.GetOrdinal("created_at");
+        bool isBanned = !r.IsDBNull(bannedOrd) && (r.GetValue(bannedOrd) is bool b ? b : Convert.ToInt64(r.GetValue(bannedOrd)) != 0);
         return new ResellerAccount(
             r.GetInt64(r.GetOrdinal("id")),
             r.GetString(r.GetOrdinal("username")),
-            r.GetString(r.GetOrdinal("password_hash")),
-            r.GetInt64(r.GetOrdinal("app_id")),
+            r.IsDBNull(passOrd) ? "" : r.GetString(passOrd),
+            r.IsDBNull(appIdOrd) ? 1L : Convert.ToInt64(r.GetValue(appIdOrd)),
             r.IsDBNull(appNameOrd) ? "" : r.GetString(appNameOrd),
-            r.GetInt32(r.GetOrdinal("banned")) == 1,
-            r.GetString(r.GetOrdinal("note")),
-            r.GetInt64(r.GetOrdinal("created_at"))
+            isBanned,
+            r.IsDBNull(noteOrd) ? "" : r.GetString(noteOrd),
+            r.IsDBNull(createdOrd) ? 0L : Convert.ToInt64(r.GetValue(createdOrd))
         );
     }
 
