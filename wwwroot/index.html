@@ -536,6 +536,67 @@
                 </table>
               </div>
             </div>
+
+            <div class="section-header" style="margin-top:26px;">
+              <div>
+                <h2 class="section-title" style="font-size:1.1rem;">.so Watermark Leak Tracer</h2>
+                <p class="section-sub">Trace a leaked .so ELF back to the exact user/HWID via SHA-256 or 64-hex EXWM canary.</p>
+              </div>
+              <div class="btn-group">
+                <button id="refresh-watermarks-btn" class="btn btn-outline btn-sm">Refresh</button>
+              </div>
+            </div>
+
+            <div class="filter-toolbar">
+              <div class="muted text-xs">Per-session EXWM 32-byte canary embedded inside delivered ELF payloads</div>
+              <input id="watermark-search" class="search-input" type="search" placeholder="Search canary hex, ELF SHA256, user, HWID..." />
+            </div>
+
+            <div class="panel flush">
+              <div class="table-scroll">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>Issued</th>
+                      <th>Slot</th>
+                      <th>Subject</th>
+                      <th>HWID</th>
+                      <th>EXWM Canary</th>
+                      <th>ELF SHA-256</th>
+                    </tr>
+                  </thead>
+                  <tbody id="watermarks-tbody"></tbody>
+                </table>
+              </div>
+            </div>
+
+            <div class="section-header" style="margin-top:26px;">
+              <div>
+                <h2 class="section-title" style="font-size:1.1rem;">Tamper Telemetry</h2>
+                <p class="section-sub">Signed runtime shield tamper alerts (JIT mismatch, ntdll hooks, HW breakpoints, debuggers).</p>
+              </div>
+              <div class="btn-group">
+                <button id="refresh-tamper-btn" class="btn btn-outline btn-sm">Refresh</button>
+              </div>
+            </div>
+
+            <div class="panel flush">
+              <div class="table-scroll">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>Time</th>
+                      <th>Reason</th>
+                      <th>Flags</th>
+                      <th>IP</th>
+                      <th>HWID Hash</th>
+                      <th>Session</th>
+                    </tr>
+                  </thead>
+                  <tbody id="tamper-tbody"></tbody>
+                </table>
+              </div>
+            </div>
           </section>
 
           <!-- SETTINGS -->
@@ -640,6 +701,6 @@
     </div>
   </div>
 
-  <script src="/app.js?v=5"></script>
+  <script src="/app.js?v=7"></script>
 </body>
 </html>

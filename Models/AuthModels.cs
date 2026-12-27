@@ -60,7 +60,9 @@ public sealed record HwidEntry(
     string Note,
     long? LastLoginAt,
     string LastIp,
-    long CreatedAt
+    long CreatedAt,
+    string HwProof = "",
+    bool ShadowBanned = false
 );
 
 public sealed record BlockedHwid(
@@ -72,6 +74,51 @@ public sealed record BlockedHwid(
     int AttemptCount,
     long BlockedAt,
     long LastAttemptAt
+);
+
+public sealed record AuthSession(
+    string SessionId,
+    string Subject,
+    string Role,
+    string Hwid,
+    long IssuedAt,
+    long ExpiresAt,
+    bool Revoked,
+    long LastSeenAt,
+    string LastIp,
+    string HwProof = "",
+    string ManifestHash = ""
+);
+
+public sealed record DeviceKey(
+    long Id,
+    string Hwid,
+    string DevicePub,
+    string Assurance,
+    long CreatedAt,
+    long LastSeenAt,
+    bool Revoked
+);
+
+public sealed record TamperEvent(
+    long Id,
+    string HwidHash,
+    string SessionId,
+    string Reason,
+    int DetailCode,
+    string Ip,
+    long CreatedAt
+);
+
+public sealed record SoWatermark(
+    long Id,
+    int SlotId,
+    string Subject,
+    string Hwid,
+    string SessionId,
+    string Canary,
+    string ElfSha256,
+    long CreatedAt
 );
 
 public sealed record AuthLog(
@@ -100,11 +147,41 @@ public sealed record DashboardStats(
 );
 
 // Client API DTOs
-public sealed record ClientInitRequest(string? Name, string? OwnerId, string? Secret, string? Version, string? Hwid = null, string? Nonce = null);
-public sealed record ClientHwidRequest(string? Name, string? OwnerId, string? Secret, string? Version, string? Hwid, string? Nonce = null);
-public sealed record ClientLoginRequest(string? Name, string? OwnerId, string? Secret, string? Version, string? Username, string? Password, string? Hwid, string? Nonce = null);
-public sealed record ClientLicenseRequest(string? Name, string? OwnerId, string? Secret, string? Version, string? Key, string? Hwid, string? Nonce = null);
-public sealed record ClientRegisterRequest(string? Name, string? OwnerId, string? Secret, string? Version, string? Username, string? Password, string? Key, string? Hwid, string? Nonce = null);
+public sealed record ClientInitRequest(string? Name, string? OwnerId, string? Secret, string? Version, string? Hwid = null, string? Nonce = null, string? ClientPub = null, string? HwProof = null, string? DevicePub = null, string? DeviceChallenge = null, string? DeviceSig = null, uint DeviceAssurance = 0);
+public sealed record ClientHwidRequest(string? Name, string? OwnerId, string? Secret, string? Version, string? Hwid, string? Nonce = null, string? ClientPub = null, string? HwProof = null, string? DevicePub = null, string? DeviceChallenge = null, string? DeviceSig = null, uint DeviceAssurance = 0);
+public sealed record ClientLoginRequest(string? Name, string? OwnerId, string? Secret, string? Version, string? Username, string? Password, string? Hwid, string? Nonce = null, string? ClientPub = null, string? HwProof = null, string? DevicePub = null, string? DeviceChallenge = null, string? DeviceSig = null, uint DeviceAssurance = 0);
+public sealed record ClientLicenseRequest(string? Name, string? OwnerId, string? Secret, string? Version, string? Key, string? Hwid, string? Nonce = null, string? ClientPub = null, string? HwProof = null, string? DevicePub = null, string? DeviceChallenge = null, string? DeviceSig = null, uint DeviceAssurance = 0);
+public sealed record ClientRegisterRequest(string? Name, string? OwnerId, string? Secret, string? Version, string? Username, string? Password, string? Key, string? Hwid, string? Nonce = null, string? ClientPub = null, string? HwProof = null, string? DevicePub = null, string? DeviceChallenge = null, string? DeviceSig = null, uint DeviceAssurance = 0);
+public sealed record ClientHeartbeatRequest(string? Name, string? OwnerId, string? Secret, string? Version, string? SessionId, string? Hwid, string? ClientPub, string? Nonce = null, string? HwProof = null, string? ManifestHash = null, string? IntegrityProof = null);
+public sealed record ClientPayloadRequest(string? Name, string? OwnerId, string? Secret, string? Version, string? SessionId, string? Hwid, int SlotId, string? ClientPub, string? Nonce = null, string? HwProof = null, string? ManifestHash = null);
+public sealed record ClientManifestRequest(string? Name, string? OwnerId, string? Version, string? SessionId, string? Hwid, string? HwProof, string? Nonce = null);
+public sealed record ClientTelemetryRequest(string? Name, string? OwnerId, string? Version, string? SessionId, string? Hwid, string? HwProof, string? Reason, int DetailCode, string? Nonce = null);
+public sealed record ClientAuditRequest(
+    string? Name,
+    string? OwnerId,
+    string? Version,
+    string? SessionId,
+    string? Hwid,
+    string? HwProof,
+    string? AuditType,
+    string? AuthType,
+    string? Expiry,
+    string? PcName,
+    string? DeviceUser,
+    string? Game,
+    string? Ign,
+    ulong? Uid,
+    string? Arch,
+    string? MatchId,
+    int? TeamId,
+    string? MatchMode,
+    string[]? Roster,
+    string? OpponentIgn,
+    string? OpponentUser,
+    string? OpponentPc,
+    string? OpponentHwid,
+    string? Nonce = null
+);
 
 // Admin API DTOs
 public sealed record AdminLoginRequest(string? Username, string? Password);
@@ -112,7 +189,7 @@ public sealed record CreateUserRequest(string? Username, string? Password, strin
 public sealed record UpdateUserRequest(string? Password, string? Role, long? ExpiresAt, int? AddDays, bool? MakeLifetime, bool? HwidLock, bool? Banned, string? BanReason, string? Note, string? Hwid = null);
 public sealed record GenerateKeysRequest(int Count, string? Prefix, string? Role, int DurationDays, bool HwidLock, string? Note, string? Hwid = null);
 public sealed record CreateHwidRequest(string? Hwid, string? Role, int DurationDays, string? Note);
-public sealed record UpdateHwidRequest(string? Hwid, string? Role, long? ExpiresAt, int? AddDays, bool? MakeLifetime, bool? Banned, string? BanReason, string? Note);
+public sealed record UpdateHwidRequest(string? Hwid, string? Role, long? ExpiresAt, int? AddDays, bool? MakeLifetime, bool? Banned, string? BanReason, string? Note, bool? ResetProof = null, bool? ShadowBanned = null, bool? ResetDevice = null);
 public sealed record UpdateSettingsRequest(
     string? AppName,
     string? Version,

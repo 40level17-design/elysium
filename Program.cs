@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.IO.Compression;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -43,20 +44,28 @@ var repo = app.Services.GetRequiredService<AuthRepository>();
 var webhook = app.Services.GetRequiredService<WebhookService>();
 repo.Initialize();
 byte[] payloadMasterKey = LoadPayloadMasterKey();
+using ECDsa serverSigningKey = LoadServerSigningKey();
 var rateLimits = new ConcurrentDictionary<string, (int count, long windowStart)>(StringComparer.Ordinal);
 var seenNonces = new ConcurrentDictionary<string, long>(StringComparer.Ordinal);
+var hwidRecentSubnets = new ConcurrentDictionary<string, List<(string subnet, long ts)>>(StringComparer.OrdinalIgnoreCase);
+const long SessionTtlSeconds = 300;
+const string CurrentBuildId = "2026.12.28-L2";
+const string CurrentManifestKeyId = "m-2026-12-28";
 
 app.Use(async (ctx, next) =>
 {
     if (ctx.Request.Path.StartsWithSegments("/api/v1"))
     {
         string ip = GetClientIp(ctx);
+        bool isAudit = ctx.Request.Path.StartsWithSegments("/api/v1/audit");
+        string bucket = isAudit ? $"{ip}|audit" : ip;
+        int maxPerMin = isAudit ? 240 : 40;
         long nowSec = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
         var entry = rateLimits.AddOrUpdate(
-            ip,
+            bucket,
             _ => (1, nowSec),
             (_, cur) => (nowSec - cur.windowStart >= 60) ? (1, nowSec) : (cur.count + 1, cur.windowStart));
-        if (entry.count > 30)
+        if (entry.count > maxPerMin)
         {
             ctx.Response.StatusCode = 429;
             await ctx.Response.WriteAsJsonAsync(new { success = false, message = "Too many requests. Please wait a minute." });
@@ -99,17 +108,28 @@ app.MapGet("/health", () => Results.Ok(new
 // Public Client API (/api/v1/*)
 // ---------------------------------------------------------------------------
 
+app.MapPost("/api/v1/challenge", (HttpContext ctx) =>
+{
+    long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+    string ch = Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
+    repo.CreateChallenge(ch, now + 60);
+    string sig = Convert.ToBase64String(serverSigningKey.SignData(
+        Encoding.UTF8.GetBytes($"ElysiumX-Challenge-v2|{ch}|{now}"),
+        HashAlgorithmName.SHA256));
+    return Results.Ok(new { success = true, challenge = ch, serverTime = now, sig });
+});
+
 app.MapPost("/api/v1/init", (ClientInitRequest req, HttpContext ctx) =>
 {
     var settings = repo.GetSettings();
+    string hwid = (req.Hwid ?? "").Trim();
     var check = ValidateApp(settings, req.Name, req.OwnerId, req.Secret, req.Version);
     if (!check.Ok)
-        return Results.Ok(new { success = false, message = check.Error, hwidAuthorized = false, selfDelete = false });
+        return Results.Ok(SignSimpleFailure("init", check.Error, hwid, false, false, false, false, req.Nonce));
     if (!ConsumeNonce(req.Nonce))
-        return Results.Ok(new { success = false, message = "Invalid or replayed request nonce.", hwidAuthorized = false, selfDelete = false });
+        return Results.Ok(SignSimpleFailure("init", "Invalid or replayed request nonce.", hwid, false, false, false, false, req.Nonce));
 
     string ip = GetClientIp(ctx);
-    string hwid = (req.Hwid ?? "").Trim();
     long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
     var hwidCheck = EvaluateHwidAccess(hwid, settings, now);
 
@@ -118,16 +138,7 @@ app.MapPost("/api/v1/init", (ClientInitRequest req, HttpContext ctx) =>
         string subject = string.IsNullOrWhiteSpace(hwid) ? "missing-hwid" : hwid;
         BlockRejectedHwid(hwid, hwidCheck.Error, subject, ip);
         LogAndNotify("init", subject, false, hwidCheck.Error, ip, hwid, settings.DiscordWebhook);
-        return Results.Ok(new
-        {
-            success = false,
-            message = hwidCheck.Error,
-            hwidAppended = false,
-            hwidAuthorized = false,
-            hwidUnauthorized = true,
-            hwidBlocked = !string.IsNullOrWhiteSpace(hwid),
-            selfDelete = true
-        });
+        return Results.Ok(SignSimpleFailure("init", hwidCheck.Error, hwid, false, false, true, !string.IsNullOrWhiteSpace(hwid), req.Nonce, selfDelete: true));
     }
 
     if (hwidCheck.Blocked)
@@ -135,47 +146,37 @@ app.MapPost("/api/v1/init", (ClientInitRequest req, HttpContext ctx) =>
         string subject = string.IsNullOrWhiteSpace(hwid) ? "missing-hwid" : hwid;
         BlockRejectedHwid(hwid, hwidCheck.Error, subject, ip);
         LogAndNotify("init", subject, false, hwidCheck.Error, ip, hwid, settings.DiscordWebhook);
-        return Results.Ok(new
-        {
-            success = false,
-            message = hwidCheck.Error,
-            hwidAppended = false,
-            hwidAuthorized = false,
-            hwidUnauthorized = true,
-            hwidBlocked = true,
-            selfDelete = true
-        });
+        return Results.Ok(SignSimpleFailure("init", hwidCheck.Error, hwid, false, false, true, true, req.Nonce, selfDelete: true));
     }
 
     if (hwidCheck.Ok && hwidCheck.Entry is not null)
     {
         var entry = hwidCheck.Entry;
+        string hwProof = (req.HwProof ?? "").Trim();
+        var proofCheck = ValidateHwProofAndIp(entry, hwid, hwProof, string.IsNullOrWhiteSpace(entry.Note) ? hwid : entry.Note, ip, now);
+        if (!proofCheck.Ok)
+        {
+            BlockRejectedHwid(hwid, proofCheck.Error, hwid, ip);
+            LogAndNotify("init", hwid, false, proofCheck.Error, ip, hwid, settings.DiscordWebhook);
+            return Results.Ok(SignSimpleFailure("init", proofCheck.Error, hwid, false, false, true, true, req.Nonce, selfDelete: true));
+        }
+
+        var devCheck = VerifyOrBindDeviceKey(hwid, hwProof, req.DevicePub, req.DeviceChallenge, req.DeviceSig, req.DeviceAssurance, req.Nonce);
+        if (!devCheck.Ok)
+        {
+            BlockRejectedHwid(hwid, devCheck.Error, hwid, ip);
+            LogAndNotify("init", hwid, false, devCheck.Error, ip, hwid, settings.DiscordWebhook);
+            return Results.Ok(SignSimpleFailure("init", devCheck.Error, hwid, false, false, true, true, req.Nonce, selfDelete: true));
+        }
+
         bgWriteQueue.Writer.TryWrite(() => repo.RecordHwidLogin(entry.Id, ip));
         bool isAdmin = entry.Role.Equals("admin", StringComparison.OrdinalIgnoreCase);
         string expiryText = FormatExpiryText(entry.ExpiresAt);
         string displayUser = string.IsNullOrWhiteSpace(entry.Note) ? entry.Hwid : entry.Note;
-        string pKey = WrapPayloadKey(payloadMasterKey, settings.AppSecret, "init", hwid, req.Nonce);
-        return Results.Ok(new
-        {
-            success = true,
-            message = "Initialized.",
-            appName = settings.AppName,
-            version = settings.Version,
-            hwidAppended = true,
-            hwidAuthorized = true,
-            hwidUnauthorized = false,
-            hwidBlocked = false,
-            selfDelete = false,
-            username = displayUser,
-            role = entry.Role,
-            isAdmin,
-            expiry = expiryText,
-            expiryUnix = entry.ExpiresAt ?? 0,
-            payloadKey = pKey,
-            sig = SignClientResponse(settings.AppSecret, "init", true, true, true, hwid, isAdmin, expiryText, displayUser, pKey, req.Nonce)
-        });
+        return Results.Ok(BuildSignedAuthSuccess("init", settings, hwid, hwProof, displayUser, entry.Role, isAdmin, expiryText, entry.ExpiresAt ?? 0, req.ClientPub, req.Nonce, now, ip, "Initialized.", shadowBan: entry.ShadowBanned));
     }
 
+    string initSig = SignClientResponseEcdsa(serverSigningKey, "init", true, false, false, hwid, (req.HwProof ?? "").Trim(), false, "N/A", "", "", now, 0, "", "", req.Nonce);
     return Results.Ok(new
     {
         success = true,
@@ -187,7 +188,9 @@ app.MapPost("/api/v1/init", (ClientInitRequest req, HttpContext ctx) =>
         hwidUnauthorized = false,
         hwidBlocked = false,
         selfDelete = false,
-        sig = SignClientResponse(settings.AppSecret, "init", true, false, false, hwid, false, "N/A", "", "", req.Nonce)
+        issuedAt = now,
+        expiresAt = 0L,
+        sig = initSig
     });
 });
 
@@ -199,9 +202,9 @@ app.MapPost("/api/v1/hwid", (ClientHwidRequest req, HttpContext ctx) =>
 
     var appCheck = ValidateApp(settings, req.Name, req.OwnerId, req.Secret, req.Version);
     if (!appCheck.Ok)
-        return Results.Ok(new { success = false, message = appCheck.Error, hwidAuthorized = false, selfDelete = false });
+        return Results.Ok(SignSimpleFailure("hwid", appCheck.Error, hwid, false, false, false, false, req.Nonce));
     if (!ConsumeNonce(req.Nonce))
-        return Results.Ok(new { success = false, message = "Invalid or replayed request nonce.", hwidAuthorized = false, selfDelete = false });
+        return Results.Ok(SignSimpleFailure("hwid", "Invalid or replayed request nonce.", hwid, false, false, false, false, req.Nonce));
 
     long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
     var hwidCheck = EvaluateHwidAccess(hwid, settings, now);
@@ -210,43 +213,34 @@ app.MapPost("/api/v1/hwid", (ClientHwidRequest req, HttpContext ctx) =>
         string subject = string.IsNullOrWhiteSpace(hwid) ? "missing-hwid" : hwid;
         BlockRejectedHwid(hwid, hwidCheck.Error, subject, ip);
         LogAndNotify("hwid", subject, false, hwidCheck.Error, ip, hwid, settings.DiscordWebhook);
-        return Results.Ok(new
-        {
-            success = false,
-            message = hwidCheck.Error,
-            hwidAppended = false,
-            hwidAuthorized = false,
-            hwidUnauthorized = true,
-            hwidBlocked = !string.IsNullOrWhiteSpace(hwid),
-            selfDelete = true
-        });
+        return Results.Ok(SignSimpleFailure("hwid", hwidCheck.Error, hwid, false, false, true, !string.IsNullOrWhiteSpace(hwid), req.Nonce, selfDelete: true));
     }
 
     var entry = hwidCheck.Entry;
+    string hwProof = (req.HwProof ?? "").Trim();
+    string displayName = string.IsNullOrWhiteSpace(entry.Note) ? entry.Hwid : entry.Note;
+    var proofCheck = ValidateHwProofAndIp(entry, hwid, hwProof, displayName, ip, now);
+    if (!proofCheck.Ok)
+    {
+        BlockRejectedHwid(hwid, proofCheck.Error, displayName, ip);
+        LogAndNotify("hwid", displayName, false, proofCheck.Error, ip, hwid, settings.DiscordWebhook);
+        return Results.Ok(SignSimpleFailure("hwid", proofCheck.Error, hwid, false, false, true, true, req.Nonce, selfDelete: true));
+    }
+
+    var devCheck = VerifyOrBindDeviceKey(hwid, hwProof, req.DevicePub, req.DeviceChallenge, req.DeviceSig, req.DeviceAssurance, req.Nonce);
+    if (!devCheck.Ok)
+    {
+        BlockRejectedHwid(hwid, devCheck.Error, displayName, ip);
+        LogAndNotify("hwid", displayName, false, devCheck.Error, ip, hwid, settings.DiscordWebhook);
+        return Results.Ok(SignSimpleFailure("hwid", devCheck.Error, hwid, false, false, true, true, req.Nonce, selfDelete: true));
+    }
+
     bgWriteQueue.Writer.TryWrite(() => repo.RecordHwidLogin(entry.Id, ip));
     bool isAdmin = entry.Role.Equals("admin", StringComparison.OrdinalIgnoreCase);
     string expiryText = FormatExpiryText(entry.ExpiresAt);
-    string displayName = string.IsNullOrWhiteSpace(entry.Note) ? entry.Hwid : entry.Note;
     LogAndNotify("hwid", displayName, true, $"HWID authenticated ({entry.Role}, {expiryText}).", ip, hwid, settings.DiscordWebhook);
 
-    string pKey = WrapPayloadKey(payloadMasterKey, settings.AppSecret, "hwid", hwid, req.Nonce);
-    return Results.Ok(new
-    {
-        success = true,
-        message = "HWID authenticated.",
-        username = displayName,
-        role = entry.Role,
-        isAdmin,
-        expiry = expiryText,
-        expiryUnix = entry.ExpiresAt ?? 0,
-        hwidAppended = true,
-        hwidAuthorized = true,
-        hwidUnauthorized = false,
-        hwidBlocked = false,
-        selfDelete = false,
-        payloadKey = pKey,
-        sig = SignClientResponse(settings.AppSecret, "hwid", true, true, true, hwid, isAdmin, expiryText, displayName, pKey, req.Nonce)
-    });
+    return Results.Ok(BuildSignedAuthSuccess("hwid", settings, hwid, hwProof, displayName, entry.Role, isAdmin, expiryText, entry.ExpiresAt ?? 0, req.ClientPub, req.Nonce, now, ip, "HWID authenticated.", shadowBan: entry.ShadowBanned));
 });
 
 app.MapPost("/api/v1/login", (ClientLoginRequest req, HttpContext ctx) =>
@@ -259,53 +253,70 @@ app.MapPost("/api/v1/login", (ClientLoginRequest req, HttpContext ctx) =>
 
     var appCheck = ValidateApp(settings, req.Name, req.OwnerId, req.Secret, req.Version);
     if (!appCheck.Ok)
-        return Results.Ok(new { success = false, message = appCheck.Error, hwidAppended = false, hwidAuthorized = false });
+        return Results.Ok(SignSimpleFailure("login", appCheck.Error, hwid, false, false, false, false, req.Nonce));
     if (!ConsumeNonce(req.Nonce))
-        return Results.Ok(new { success = false, message = "Invalid or replayed request nonce.", hwidAppended = false, hwidAuthorized = false });
+        return Results.Ok(SignSimpleFailure("login", "Invalid or replayed request nonce.", hwid, false, false, false, false, req.Nonce));
 
     if (string.IsNullOrWhiteSpace(hwid))
     {
         LogAndNotify("login", username, false, "HWID missing.", ip, hwid, settings.DiscordWebhook);
-        return Results.Ok(new { success = false, message = "Hardware ID is required.", hwidAppended = false, hwidAuthorized = false, hwidUnauthorized = true, hwidBlocked = false, selfDelete = true });
+        return Results.Ok(SignSimpleFailure("login", "Hardware ID is required.", hwid, false, false, true, false, req.Nonce, selfDelete: true));
     }
 
     long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
     var hwidPolicy = VerifyLoginHwidPolicy(hwid, settings, now);
-    if (!hwidPolicy.Ok)
+    if (!hwidPolicy.Ok || hwidPolicy.Entry is null)
     {
         BlockRejectedHwid(hwid, hwidPolicy.Error, username, ip);
         LogAndNotify("login", username, false, hwidPolicy.Error, ip, hwid, settings.DiscordWebhook);
-        return Results.Ok(new { success = false, message = hwidPolicy.Error, hwidAppended = false, hwidAuthorized = false, hwidUnauthorized = true, hwidBlocked = true, selfDelete = true });
+        return Results.Ok(SignSimpleFailure("login", hwidPolicy.Error, hwid, false, false, true, true, req.Nonce, selfDelete: true));
+    }
+
+    string hwProof = (req.HwProof ?? "").Trim();
+    var proofCheck = ValidateHwProofAndIp(hwidPolicy.Entry, hwid, hwProof, username, ip, now);
+    if (!proofCheck.Ok)
+    {
+        BlockRejectedHwid(hwid, proofCheck.Error, username, ip);
+        LogAndNotify("login", username, false, proofCheck.Error, ip, hwid, settings.DiscordWebhook);
+        return Results.Ok(SignSimpleFailure("login", proofCheck.Error, hwid, false, false, true, true, req.Nonce, selfDelete: true));
+    }
+
+    var devCheck = VerifyOrBindDeviceKey(hwid, hwProof, req.DevicePub, req.DeviceChallenge, req.DeviceSig, req.DeviceAssurance, req.Nonce);
+    if (!devCheck.Ok)
+    {
+        BlockRejectedHwid(hwid, devCheck.Error, username, ip);
+        LogAndNotify("login", username, false, devCheck.Error, ip, hwid, settings.DiscordWebhook);
+        return Results.Ok(SignSimpleFailure("login", devCheck.Error, hwid, false, false, true, true, req.Nonce, selfDelete: true));
     }
 
     if (string.IsNullOrWhiteSpace(username) || string.IsNullOrWhiteSpace(password))
-        return Results.Ok(new { success = false, message = "Username and password are required.", hwidAppended = hwidPolicy.Appended, hwidAuthorized = false });
+        return Results.Ok(SignSimpleFailure("login", "Username and password are required.", hwid, hwidPolicy.Appended, false, false, false, req.Nonce));
 
     var user = repo.GetUserByUsername(username);
     if (user is null || !SecurityHelper.VerifyPassword(password, user.PasswordHash))
     {
         LogAndNotify("login", username, false, "Invalid username or password.", ip, hwid, settings.DiscordWebhook);
-        return Results.Ok(new { success = false, message = "Invalid username or password.", hwidAppended = hwidPolicy.Appended, hwidAuthorized = false });
+        return Results.Ok(SignSimpleFailure("login", "Invalid username or password.", hwid, hwidPolicy.Appended, false, false, false, req.Nonce));
     }
 
     if (user.Banned)
     {
         string msg = string.IsNullOrWhiteSpace(user.BanReason) ? "Account is banned." : $"Banned: {user.BanReason}";
         LogAndNotify("login", username, false, msg, ip, hwid, settings.DiscordWebhook);
-        return Results.Ok(new { success = false, message = msg, hwidAppended = hwidPolicy.Appended, hwidAuthorized = false });
+        return Results.Ok(SignSimpleFailure("login", msg, hwid, hwidPolicy.Appended, false, false, false, req.Nonce));
     }
 
     if (user.ExpiresAt.HasValue && user.ExpiresAt.Value <= now)
     {
         LogAndNotify("login", username, false, "Subscription expired.", ip, hwid, settings.DiscordWebhook);
-        return Results.Ok(new { success = false, message = "Subscription expired. Contact admin to renew.", hwidAppended = hwidPolicy.Appended, hwidAuthorized = false, selfDelete = false });
+        return Results.Ok(SignSimpleFailure("login", "Subscription expired. Contact admin to renew.", hwid, hwidPolicy.Appended, false, false, false, req.Nonce));
     }
 
     if (user.HwidLock && !string.IsNullOrWhiteSpace(user.Hwid) && !string.Equals(user.Hwid, hwid, StringComparison.OrdinalIgnoreCase))
     {
         BlockRejectedHwid(hwid, $"HWID mismatch for user '{username}'", username, ip);
         LogAndNotify("login", username, false, "HWID mismatch.", ip, hwid, settings.DiscordWebhook);
-        return Results.Ok(new { success = false, message = "HWID mismatch. Your HWID has been blocked; unblock via website.", hwidAppended = false, hwidAuthorized = false, hwidUnauthorized = true, hwidBlocked = true, selfDelete = true });
+        return Results.Ok(SignSimpleFailure("login", "HWID mismatch. Your HWID has been blocked; unblock via website.", hwid, false, false, true, true, req.Nonce, selfDelete: true));
     }
 
     bool needsSyncBind = user.HwidLock && string.IsNullOrWhiteSpace(user.Hwid) && !string.IsNullOrWhiteSpace(hwid);
@@ -318,24 +329,7 @@ app.MapPost("/api/v1/login", (ClientLoginRequest req, HttpContext ctx) =>
     string expiryText = FormatExpiryText(user.ExpiresAt);
     LogAndNotify("login", user.Username, true, $"Logged in ({user.Role}, {expiryText}).", ip, hwid, settings.DiscordWebhook);
 
-    string pKey = WrapPayloadKey(payloadMasterKey, settings.AppSecret, "login", hwid, req.Nonce);
-    return Results.Ok(new
-    {
-        success = true,
-        message = "Authenticated.",
-        username = user.Username,
-        role = user.Role,
-        isAdmin,
-        expiry = expiryText,
-        expiryUnix = user.ExpiresAt ?? 0,
-        hwidAppended = true,
-        hwidAuthorized = true,
-        hwidUnauthorized = false,
-        hwidBlocked = false,
-        selfDelete = false,
-        payloadKey = pKey,
-        sig = SignClientResponse(settings.AppSecret, "login", true, true, true, hwid, isAdmin, expiryText, user.Username, pKey, req.Nonce)
-    });
+    return Results.Ok(BuildSignedAuthSuccess("login", settings, hwid, hwProof, user.Username, user.Role, isAdmin, expiryText, user.ExpiresAt ?? 0, req.ClientPub, req.Nonce, now, ip, "Authenticated.", shadowBan: hwidPolicy.Entry.ShadowBanned));
 });
 
 app.MapPost("/api/v1/license", (ClientLicenseRequest req, HttpContext ctx) =>
@@ -347,36 +341,53 @@ app.MapPost("/api/v1/license", (ClientLicenseRequest req, HttpContext ctx) =>
 
     var appCheck = ValidateApp(settings, req.Name, req.OwnerId, req.Secret, req.Version);
     if (!appCheck.Ok)
-        return Results.Ok(new { success = false, message = appCheck.Error, hwidAppended = false, hwidAuthorized = false });
+        return Results.Ok(SignSimpleFailure("license", appCheck.Error, hwid, false, false, false, false, req.Nonce));
     if (!ConsumeNonce(req.Nonce))
-        return Results.Ok(new { success = false, message = "Invalid or replayed request nonce.", hwidAppended = false, hwidAuthorized = false });
+        return Results.Ok(SignSimpleFailure("license", "Invalid or replayed request nonce.", hwid, false, false, false, false, req.Nonce));
 
     if (string.IsNullOrWhiteSpace(hwid))
-        return Results.Ok(new { success = false, message = "Hardware ID is required.", hwidAppended = false, hwidAuthorized = false, hwidUnauthorized = true, hwidBlocked = false, selfDelete = true });
+        return Results.Ok(SignSimpleFailure("license", "Hardware ID is required.", hwid, false, false, true, false, req.Nonce, selfDelete: true));
 
     long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
     var hwidPolicy = VerifyLoginHwidPolicy(hwid, settings, now);
-    if (!hwidPolicy.Ok)
+    if (!hwidPolicy.Ok || hwidPolicy.Entry is null)
     {
         BlockRejectedHwid(hwid, hwidPolicy.Error, keyVal, ip);
         LogAndNotify("license", keyVal, false, hwidPolicy.Error, ip, hwid, settings.DiscordWebhook);
-        return Results.Ok(new { success = false, message = hwidPolicy.Error, hwidAppended = false, hwidAuthorized = false, hwidUnauthorized = true, hwidBlocked = true, selfDelete = true });
+        return Results.Ok(SignSimpleFailure("license", hwidPolicy.Error, hwid, false, false, true, true, req.Nonce, selfDelete: true));
+    }
+
+    string hwProof = (req.HwProof ?? "").Trim();
+    var proofCheck = ValidateHwProofAndIp(hwidPolicy.Entry, hwid, hwProof, keyVal, ip, now);
+    if (!proofCheck.Ok)
+    {
+        BlockRejectedHwid(hwid, proofCheck.Error, keyVal, ip);
+        LogAndNotify("license", keyVal, false, proofCheck.Error, ip, hwid, settings.DiscordWebhook);
+        return Results.Ok(SignSimpleFailure("license", proofCheck.Error, hwid, false, false, true, true, req.Nonce, selfDelete: true));
+    }
+
+    var devCheck = VerifyOrBindDeviceKey(hwid, hwProof, req.DevicePub, req.DeviceChallenge, req.DeviceSig, req.DeviceAssurance, req.Nonce);
+    if (!devCheck.Ok)
+    {
+        BlockRejectedHwid(hwid, devCheck.Error, keyVal, ip);
+        LogAndNotify("license", keyVal, false, devCheck.Error, ip, hwid, settings.DiscordWebhook);
+        return Results.Ok(SignSimpleFailure("license", devCheck.Error, hwid, false, false, true, true, req.Nonce, selfDelete: true));
     }
 
     if (string.IsNullOrWhiteSpace(keyVal))
-        return Results.Ok(new { success = false, message = "License key is required.", hwidAppended = hwidPolicy.Appended, hwidAuthorized = false });
+        return Results.Ok(SignSimpleFailure("license", "License key is required.", hwid, hwidPolicy.Appended, false, false, false, req.Nonce));
 
     var key = repo.GetKeyByValue(keyVal);
     if (key is null)
     {
         LogAndNotify("license", keyVal, false, "Invalid license key.", ip, hwid, settings.DiscordWebhook);
-        return Results.Ok(new { success = false, message = "Invalid license key.", hwidAppended = hwidPolicy.Appended, hwidAuthorized = false });
+        return Results.Ok(SignSimpleFailure("license", "Invalid license key.", hwid, hwidPolicy.Appended, false, false, false, req.Nonce));
     }
 
     if (key.Banned)
     {
         LogAndNotify("license", key.Key, false, "License key is banned.", ip, hwid, settings.DiscordWebhook);
-        return Results.Ok(new { success = false, message = "License key is banned.", hwidAppended = hwidPolicy.Appended, hwidAuthorized = false });
+        return Results.Ok(SignSimpleFailure("license", "License key is banned.", hwid, hwidPolicy.Appended, false, false, false, req.Nonce));
     }
 
     long? expiresAt = key.ExpiresAt;
@@ -387,14 +398,14 @@ app.MapPost("/api/v1/license", (ClientLicenseRequest req, HttpContext ctx) =>
     else if (expiresAt.HasValue && expiresAt.Value <= now)
     {
         LogAndNotify("license", key.Key, false, "License key expired.", ip, hwid, settings.DiscordWebhook);
-        return Results.Ok(new { success = false, message = "License key expired.", hwidAppended = hwidPolicy.Appended, hwidAuthorized = false });
+        return Results.Ok(SignSimpleFailure("license", "License key expired.", hwid, hwidPolicy.Appended, false, false, false, req.Nonce));
     }
 
     if (key.HwidLock && !string.IsNullOrWhiteSpace(key.Hwid) && !string.Equals(key.Hwid, hwid, StringComparison.OrdinalIgnoreCase))
     {
         BlockRejectedHwid(hwid, $"License HWID mismatch for '{key.Key}'", key.Key, ip);
         LogAndNotify("license", key.Key, false, "License HWID mismatch.", ip, hwid, settings.DiscordWebhook);
-        return Results.Ok(new { success = false, message = "License is locked to another PC. Your HWID has been blocked; unblock via website.", hwidAppended = false, hwidAuthorized = false, hwidUnauthorized = true, hwidBlocked = true, selfDelete = true });
+        return Results.Ok(SignSimpleFailure("license", "License is locked to another PC. Your HWID has been blocked; unblock via website.", hwid, false, false, true, true, req.Nonce, selfDelete: true));
     }
 
     bool needsSyncActivation = !key.Used || (key.HwidLock && string.IsNullOrWhiteSpace(key.Hwid) && !string.IsNullOrWhiteSpace(hwid));
@@ -407,24 +418,7 @@ app.MapPost("/api/v1/license", (ClientLicenseRequest req, HttpContext ctx) =>
     string expiryText = FormatExpiryText(expiresAt);
     LogAndNotify("license", key.Key, true, $"License authenticated ({key.Role}, {expiryText}).", ip, hwid, settings.DiscordWebhook);
 
-    string pKey = WrapPayloadKey(payloadMasterKey, settings.AppSecret, "license", hwid, req.Nonce);
-    return Results.Ok(new
-    {
-        success = true,
-        message = "License authenticated.",
-        username = key.Key,
-        role = key.Role,
-        isAdmin,
-        expiry = expiryText,
-        expiryUnix = expiresAt ?? 0,
-        hwidAppended = true,
-        hwidAuthorized = true,
-        hwidUnauthorized = false,
-        hwidBlocked = false,
-        selfDelete = false,
-        payloadKey = pKey,
-        sig = SignClientResponse(settings.AppSecret, "license", true, true, true, hwid, isAdmin, expiryText, key.Key, pKey, req.Nonce)
-    });
+    return Results.Ok(BuildSignedAuthSuccess("license", settings, hwid, hwProof, key.Key, key.Role, isAdmin, expiryText, expiresAt ?? 0, req.ClientPub, req.Nonce, now, ip, "License authenticated.", shadowBan: hwidPolicy.Entry.ShadowBanned));
 });
 
 app.MapPost("/api/v1/register", (ClientRegisterRequest req, HttpContext ctx) =>
@@ -438,36 +432,53 @@ app.MapPost("/api/v1/register", (ClientRegisterRequest req, HttpContext ctx) =>
 
     var appCheck = ValidateApp(settings, req.Name, req.OwnerId, req.Secret, req.Version);
     if (!appCheck.Ok)
-        return Results.Ok(new { success = false, message = appCheck.Error, hwidAppended = false, hwidAuthorized = false });
+        return Results.Ok(SignSimpleFailure("register", appCheck.Error, hwid, false, false, false, false, req.Nonce));
     if (!ConsumeNonce(req.Nonce))
-        return Results.Ok(new { success = false, message = "Invalid or replayed request nonce.", hwidAppended = false, hwidAuthorized = false });
+        return Results.Ok(SignSimpleFailure("register", "Invalid or replayed request nonce.", hwid, false, false, false, false, req.Nonce));
     if (string.IsNullOrWhiteSpace(hwid))
-        return Results.Ok(new { success = false, message = "Hardware ID is required.", hwidAppended = false, hwidAuthorized = false, hwidUnauthorized = true, hwidBlocked = false, selfDelete = true });
+        return Results.Ok(SignSimpleFailure("register", "Hardware ID is required.", hwid, false, false, true, false, req.Nonce, selfDelete: true));
 
     long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
     var hwidPolicy = VerifyLoginHwidPolicy(hwid, settings, now);
-    if (!hwidPolicy.Ok)
+    if (!hwidPolicy.Ok || hwidPolicy.Entry is null)
     {
         BlockRejectedHwid(hwid, hwidPolicy.Error, username, ip);
         LogAndNotify("register", username, false, hwidPolicy.Error, ip, hwid, settings.DiscordWebhook);
-        return Results.Ok(new { success = false, message = hwidPolicy.Error, hwidAppended = false, hwidAuthorized = false, hwidUnauthorized = true, hwidBlocked = true, selfDelete = true });
+        return Results.Ok(SignSimpleFailure("register", hwidPolicy.Error, hwid, false, false, true, true, req.Nonce, selfDelete: true));
+    }
+
+    string hwProof = (req.HwProof ?? "").Trim();
+    var proofCheck = ValidateHwProofAndIp(hwidPolicy.Entry, hwid, hwProof, username, ip, now);
+    if (!proofCheck.Ok)
+    {
+        BlockRejectedHwid(hwid, proofCheck.Error, username, ip);
+        LogAndNotify("register", username, false, proofCheck.Error, ip, hwid, settings.DiscordWebhook);
+        return Results.Ok(SignSimpleFailure("register", proofCheck.Error, hwid, false, false, true, true, req.Nonce, selfDelete: true));
+    }
+
+    var devCheck = VerifyOrBindDeviceKey(hwid, hwProof, req.DevicePub, req.DeviceChallenge, req.DeviceSig, req.DeviceAssurance, req.Nonce);
+    if (!devCheck.Ok)
+    {
+        BlockRejectedHwid(hwid, devCheck.Error, username, ip);
+        LogAndNotify("register", username, false, devCheck.Error, ip, hwid, settings.DiscordWebhook);
+        return Results.Ok(SignSimpleFailure("register", devCheck.Error, hwid, false, false, true, true, req.Nonce, selfDelete: true));
     }
 
     if (string.IsNullOrWhiteSpace(username) || username.Length < 3)
-        return Results.Ok(new { success = false, message = "Username must be at least 3 characters.", hwidAppended = hwidPolicy.Appended, hwidAuthorized = false });
+        return Results.Ok(SignSimpleFailure("register", "Username must be at least 3 characters.", hwid, hwidPolicy.Appended, false, false, false, req.Nonce));
     if (string.IsNullOrWhiteSpace(password) || password.Length < 4)
-        return Results.Ok(new { success = false, message = "Password must be at least 4 characters.", hwidAppended = hwidPolicy.Appended, hwidAuthorized = false });
+        return Results.Ok(SignSimpleFailure("register", "Password must be at least 4 characters.", hwid, hwidPolicy.Appended, false, false, false, req.Nonce));
     if (string.IsNullOrWhiteSpace(keyVal))
-        return Results.Ok(new { success = false, message = "License key is required.", hwidAppended = hwidPolicy.Appended, hwidAuthorized = false });
+        return Results.Ok(SignSimpleFailure("register", "License key is required.", hwid, hwidPolicy.Appended, false, false, false, req.Nonce));
 
     if (repo.GetUserByUsername(username) is not null)
-        return Results.Ok(new { success = false, message = "Username already exists.", hwidAppended = hwidPolicy.Appended, hwidAuthorized = false });
+        return Results.Ok(SignSimpleFailure("register", "Username already exists.", hwid, hwidPolicy.Appended, false, false, false, req.Nonce));
 
     var key = repo.GetKeyByValue(keyVal);
     if (key is null || key.Banned || key.Used)
     {
         LogAndNotify("register", username, false, "Invalid or already used license key.", ip, hwid, settings.DiscordWebhook);
-        return Results.Ok(new { success = false, message = "Invalid or already used license key.", hwidAppended = hwidPolicy.Appended, hwidAuthorized = false });
+        return Results.Ok(SignSimpleFailure("register", "Invalid or already used license key.", hwid, hwidPolicy.Appended, false, false, false, req.Nonce));
     }
 
     if (key.HwidLock && !string.IsNullOrWhiteSpace(key.Hwid) &&
@@ -475,7 +486,7 @@ app.MapPost("/api/v1/register", (ClientRegisterRequest req, HttpContext ctx) =>
     {
         BlockRejectedHwid(hwid, $"Pre-bound key HWID mismatch for '{key.Key}'", username, ip);
         LogAndNotify("register", username, false, "Pre-bound key HWID mismatch.", ip, hwid, settings.DiscordWebhook);
-        return Results.Ok(new { success = false, message = "License key is restricted to another HWID.", hwidAppended = false, hwidAuthorized = false, hwidUnauthorized = true, hwidBlocked = true, selfDelete = true });
+        return Results.Ok(SignSimpleFailure("register", "License key is restricted to another HWID.", hwid, false, false, true, true, req.Nonce, selfDelete: true));
     }
 
     var user = repo.CreateUser(username, password, key.Role, key.DurationDays, key.HwidLock, $"Registered via {key.Key}");
@@ -487,24 +498,398 @@ app.MapPost("/api/v1/register", (ClientRegisterRequest req, HttpContext ctx) =>
     string expiryText = FormatExpiryText(user.ExpiresAt);
     LogAndNotify("register", user.Username, true, $"Registered with key {key.Key} ({user.Role}, {expiryText}).", ip, hwid, settings.DiscordWebhook);
 
-    string pKey = WrapPayloadKey(payloadMasterKey, settings.AppSecret, "register", hwid, req.Nonce);
+    return Results.Ok(BuildSignedAuthSuccess("register", settings, hwid, hwProof, user.Username, user.Role, isAdmin, expiryText, user.ExpiresAt ?? 0, req.ClientPub, req.Nonce, now, ip, "Account registered and activated.", shadowBan: hwidPolicy.Entry.ShadowBanned));
+});
+
+app.MapPost("/api/v1/heartbeat", (ClientHeartbeatRequest req, HttpContext ctx) =>
+{
+    var settings = repo.GetSettings();
+    string ip = GetClientIp(ctx);
+    string hwid = (req.Hwid ?? "").Trim();
+    string sid = (req.SessionId ?? "").Trim();
+
+    var appCheck = ValidateApp(settings, req.Name, req.OwnerId, req.Secret, req.Version);
+    if (!appCheck.Ok)
+        return Results.Ok(SignSimpleFailure("heartbeat", appCheck.Error, hwid, false, false, false, false, req.Nonce));
+    if (!ConsumeNonce(req.Nonce))
+        return Results.Ok(SignSimpleFailure("heartbeat", "Invalid or replayed request nonce.", hwid, false, false, false, false, req.Nonce));
+
+    long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+    var sess = repo.GetSession(sid);
+    if (sess is null || sess.Revoked || sess.ExpiresAt <= now)
+    {
+        return Results.Ok(SignSimpleFailure("heartbeat", "Session expired or revoked. Sign in again.", hwid, false, false, false, false, req.Nonce));
+    }
+
+    string hwProof = (req.HwProof ?? "").Trim();
+    if (!string.Equals(sess.Hwid, hwid, StringComparison.OrdinalIgnoreCase) ||
+        (!string.IsNullOrEmpty(sess.HwProof) && !string.Equals(sess.HwProof, hwProof, StringComparison.OrdinalIgnoreCase)))
+    {
+        repo.RevokeSession(sid);
+        BlockRejectedHwid(hwid, "Session HWID/hardware proof mismatch", sess.Subject, ip);
+        LogAndNotify("heartbeat", sess.Subject, false, "Session HWID/proof hijack blocked.", ip, hwid, settings.DiscordWebhook);
+        return Results.Ok(SignSimpleFailure("heartbeat", "Session hardware mismatch.", hwid, false, false, true, true, req.Nonce, selfDelete: true));
+    }
+
+    var hwidPolicy = VerifyLoginHwidPolicy(hwid, settings, now);
+    if (!hwidPolicy.Ok || hwidPolicy.Entry is null)
+    {
+        repo.RevokeSession(sid);
+        BlockRejectedHwid(hwid, hwidPolicy.Error, sess.Subject, ip);
+        LogAndNotify("heartbeat", sess.Subject, false, hwidPolicy.Error, ip, hwid, settings.DiscordWebhook);
+        return Results.Ok(SignSimpleFailure("heartbeat", hwidPolicy.Error, hwid, false, false, true, true, req.Nonce, selfDelete: true));
+    }
+
+    var proofCheck = ValidateHwProofAndIp(hwidPolicy.Entry, hwid, hwProof, sess.Subject, ip, now);
+    if (!proofCheck.Ok)
+    {
+        repo.RevokeSession(sid);
+        BlockRejectedHwid(hwid, proofCheck.Error, sess.Subject, ip);
+        LogAndNotify("heartbeat", sess.Subject, false, proofCheck.Error, ip, hwid, settings.DiscordWebhook);
+        return Results.Ok(SignSimpleFailure("heartbeat", proofCheck.Error, hwid, false, false, true, true, req.Nonce, selfDelete: true));
+    }
+
+    long newExp = now + SessionTtlSeconds;
+    repo.RefreshSession(sid, now, newExp, ip);
+    bool isAdmin = sess.Role.Equals("admin", StringComparison.OrdinalIgnoreCase);
+    return Results.Ok(BuildSignedAuthSuccess("heartbeat", settings, hwid, hwProof, sess.Subject, sess.Role, isAdmin, "Active", newExp, req.ClientPub, req.Nonce, now, ip, "Session refreshed.", existingSessionId: sid, shadowBan: hwidPolicy.Entry.ShadowBanned));
+});
+
+app.MapPost("/api/v1/manifest", (ClientManifestRequest req, HttpContext ctx) =>
+{
+    var settings = repo.GetSettings();
+    string ip = GetClientIp(ctx);
+    string hwid = (req.Hwid ?? "").Trim();
+    string hwProof = (req.HwProof ?? "").Trim();
+    string sid = (req.SessionId ?? "").Trim();
+
+    var appCheck = ValidateApp(settings, req.Name, req.OwnerId, null, req.Version);
+    if (!appCheck.Ok)
+        return Results.Ok(new { success = false, message = appCheck.Error });
+    if (!ConsumeNonce(req.Nonce))
+        return Results.Ok(new { success = false, message = "Invalid nonce." });
+
+    long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+    var sess = repo.GetSession(sid);
+    if (sess is null || sess.Revoked || sess.ExpiresAt <= now)
+        return Results.Ok(new { success = false, message = "Session expired." });
+
+    if (!string.Equals(sess.Hwid, hwid, StringComparison.OrdinalIgnoreCase) ||
+        (!string.IsNullOrEmpty(sess.HwProof) && !string.Equals(sess.HwProof, hwProof, StringComparison.OrdinalIgnoreCase)))
+    {
+        repo.RevokeSession(sid);
+        BlockRejectedHwid(hwid, "Manifest HWID/proof mismatch", sess.Subject, ip);
+        return Results.Ok(new { success = false, selfDelete = true });
+    }
+
+    bool isAdmin = sess.Role.Equals("admin", StringComparison.OrdinalIgnoreCase);
+    var manifestObj = new
+    {
+        v = 2,
+        keyId = CurrentManifestKeyId,
+        issuedAt = now,
+        notAfter = now + 86400,
+        buildId = CurrentBuildId,
+        minClient = settings.Version,
+        maxClient = settings.Version,
+        heartbeatSec = 90,
+        features = new { safe = true, priv = isAdmin },
+        nonce = req.Nonce ?? ""
+    };
+    string manifestJson = JsonSerializer.Serialize(manifestObj);
+    string manifestHash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(manifestJson))).ToLowerInvariant();
+    repo.UpdateSessionManifestHash(sid, manifestHash);
+
+    string sig = Convert.ToBase64String(serverSigningKey.SignData(
+        Encoding.UTF8.GetBytes(manifestJson),
+        HashAlgorithmName.SHA256));
+
+    ctx.Response.Headers["X-Elysium-Sig-KeyId"] = CurrentManifestKeyId;
+    ctx.Response.Headers["X-Elysium-Sig"] = sig;
     return Results.Ok(new
     {
         success = true,
-        message = "Account registered and activated.",
-        username = user.Username,
-        role = user.Role,
-        isAdmin,
-        expiry = expiryText,
-        expiryUnix = user.ExpiresAt ?? 0,
-        hwidAppended = true,
-        hwidAuthorized = true,
-        hwidUnauthorized = false,
-        hwidBlocked = false,
-        selfDelete = false,
-        payloadKey = pKey,
-        sig = SignClientResponse(settings.AppSecret, "register", true, true, true, hwid, isAdmin, expiryText, user.Username, pKey, req.Nonce)
+        keyId = CurrentManifestKeyId,
+        manifestHash,
+        manifestJson,
+        sig
     });
+});
+
+app.MapPost("/api/v1/telemetry", (ClientTelemetryRequest req, HttpContext ctx) =>
+{
+    var settings = repo.GetSettings();
+    string ip = GetClientIp(ctx);
+    string hwid = (req.Hwid ?? "").Trim();
+    string sid = (req.SessionId ?? "").Trim();
+    if (!ConsumeNonce(req.Nonce))
+        return Results.Ok(new { success = false });
+
+    string hwidHash = string.IsNullOrWhiteSpace(hwid)
+        ? "none"
+        : Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes($"{hwid}|{settings.TokenSecret}"))).ToLowerInvariant();
+    string cleanReason = string.IsNullOrWhiteSpace(req.Reason) ? "unknown" : req.Reason.Trim();
+    if (cleanReason.Length > 48) cleanReason = cleanReason[..48];
+
+    bgWriteQueue.Writer.TryWrite(() => repo.AddTamperEvent(hwidHash, sid, cleanReason, req.DetailCode, ip));
+    return Results.Ok(new { success = true });
+});
+
+app.MapPost("/api/v1/payload", (ClientPayloadRequest req, HttpContext ctx) =>
+{
+    var settings = repo.GetSettings();
+    string ip = GetClientIp(ctx);
+    string hwid = (req.Hwid ?? "").Trim();
+    string sid = (req.SessionId ?? "").Trim();
+
+    var appCheck = ValidateApp(settings, req.Name, req.OwnerId, req.Secret, req.Version);
+    if (!appCheck.Ok)
+        return Results.Ok(SignSimpleFailure("payload", appCheck.Error, hwid, false, false, false, false, req.Nonce));
+    if (!ConsumeNonce(req.Nonce))
+        return Results.Ok(SignSimpleFailure("payload", "Invalid or replayed request nonce.", hwid, false, false, false, false, req.Nonce));
+
+    long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+    var sess = repo.GetSession(sid);
+    if (sess is null || sess.Revoked || sess.ExpiresAt <= now)
+        return Results.Ok(SignSimpleFailure("payload", "Session expired or revoked. Sign in again.", hwid, false, false, false, false, req.Nonce));
+
+    string hwProof = (req.HwProof ?? "").Trim();
+    if (!string.Equals(sess.Hwid, hwid, StringComparison.OrdinalIgnoreCase) ||
+        (!string.IsNullOrEmpty(sess.HwProof) && !string.Equals(sess.HwProof, hwProof, StringComparison.OrdinalIgnoreCase)))
+    {
+        repo.RevokeSession(sid);
+        BlockRejectedHwid(hwid, "Payload fetch HWID/proof hijack attempt", sess.Subject, ip);
+        LogAndNotify("payload", sess.Subject, false, "Payload hijack blocked.", ip, hwid, settings.DiscordWebhook);
+        return Results.Ok(SignSimpleFailure("payload", "Session hardware mismatch.", hwid, false, false, true, true, req.Nonce, selfDelete: true));
+    }
+
+    var hwidPolicy = VerifyLoginHwidPolicy(hwid, settings, now);
+    if (!hwidPolicy.Ok || hwidPolicy.Entry is null)
+    {
+        repo.RevokeSession(sid);
+        BlockRejectedHwid(hwid, hwidPolicy.Error, sess.Subject, ip);
+        LogAndNotify("payload", sess.Subject, false, hwidPolicy.Error, ip, hwid, settings.DiscordWebhook);
+        return Results.Ok(SignSimpleFailure("payload", hwidPolicy.Error, hwid, false, false, true, true, req.Nonce, selfDelete: true));
+    }
+
+    var proofCheck = ValidateHwProofAndIp(hwidPolicy.Entry, hwid, hwProof, sess.Subject, ip, now);
+    if (!proofCheck.Ok)
+    {
+        repo.RevokeSession(sid);
+        BlockRejectedHwid(hwid, proofCheck.Error, sess.Subject, ip);
+        LogAndNotify("payload", sess.Subject, false, proofCheck.Error, ip, hwid, settings.DiscordWebhook);
+        return Results.Ok(SignSimpleFailure("payload", proofCheck.Error, hwid, false, false, true, true, req.Nonce, selfDelete: true));
+    }
+
+    if (req.SlotId < 0 || req.SlotId > 5)
+        return Results.Ok(SignSimpleFailure("payload", "Invalid module slot requested.", hwid, true, false, false, false, req.Nonce));
+
+    string gzPath = Path.Combine(contentRoot, "Payloads", $"slot_{req.SlotId}.bin.gz");
+    if (!File.Exists(gzPath))
+        return Results.Ok(SignSimpleFailure("payload", "Server module unavailable.", hwid, true, false, false, false, req.Nonce));
+
+    byte[]? plainBytes = null;
+    byte[]? shared = null;
+    byte[]? aesKey = null;
+    try
+    {
+        using (var fs = File.OpenRead(gzPath))
+        using (var gz = new GZipStream(fs, CompressionMode.Decompress))
+        using (var ms = new MemoryStream())
+        {
+            gz.CopyTo(ms);
+            byte[] rawElf = ms.ToArray();
+
+            if (hwidPolicy.Entry.ShadowBanned)
+            {
+                // Layer H Shadow-Ban: return same-size random decoy bytes so decryption fails silently
+                plainBytes = RandomNumberGenerator.GetBytes(rawElf.Length);
+            }
+            else
+            {
+                // Layer I: Append 36-byte traceable ELF watermark [EXWM(4) + 32B canary] outside PT_LOAD
+                byte[] canary = RandomNumberGenerator.GetBytes(32);
+                plainBytes = new byte[rawElf.Length + 36];
+                Buffer.BlockCopy(rawElf, 0, plainBytes, 0, rawElf.Length);
+                plainBytes[rawElf.Length] = (byte)'E';
+                plainBytes[rawElf.Length + 1] = (byte)'X';
+                plainBytes[rawElf.Length + 2] = (byte)'W';
+                plainBytes[rawElf.Length + 3] = (byte)'M';
+                Buffer.BlockCopy(canary, 0, plainBytes, rawElf.Length + 4, 32);
+
+                string wmSha = Convert.ToHexString(SHA256.HashData(plainBytes)).ToLowerInvariant();
+                string canaryHex = Convert.ToHexString(canary).ToLowerInvariant();
+                bgWriteQueue.Writer.TryWrite(() => repo.AddWatermark(req.SlotId, sess.Subject, hwid, sid, canaryHex, wmSha));
+            }
+            CryptographicOperations.ZeroMemory(rawElf);
+        }
+
+        if (string.IsNullOrWhiteSpace(req.ClientPub))
+            return Results.Ok(SignSimpleFailure("payload", "Missing client ECDH key.", hwid, true, false, false, false, req.Nonce));
+
+        using var clientEcdh = ECDiffieHellman.Create();
+        clientEcdh.ImportSubjectPublicKeyInfo(Convert.FromBase64String(req.ClientPub.Trim()), out _);
+
+        using var serverEcdh = ECDiffieHellman.Create(ECCurve.NamedCurves.nistP256);
+        string serverPubB64 = Convert.ToBase64String(serverEcdh.ExportSubjectPublicKeyInfo());
+
+        string mh = (req.ManifestHash ?? sess.ManifestHash ?? "").Trim();
+        shared = serverEcdh.DeriveKeyFromHash(clientEcdh.PublicKey, HashAlgorithmName.SHA256);
+        aesKey = HKDF.DeriveKey(
+            HashAlgorithmName.SHA256,
+            shared,
+            32,
+            Encoding.UTF8.GetBytes($"{sid}|{req.Nonce ?? ""}"),
+            Encoding.UTF8.GetBytes($"ElysiumX-Payload-v2|{req.SlotId}|{mh}"));
+
+        byte[] gcmNonce = RandomNumberGenerator.GetBytes(12);
+        byte[] ct = new byte[plainBytes.Length];
+        byte[] tag = new byte[16];
+        byte[] aad = Encoding.UTF8.GetBytes($"payload|{req.SlotId}|{hwid}|{sid}|{req.Nonce ?? ""}");
+
+        using (var aesGcm = new AesGcm(aesKey, 16))
+            aesGcm.Encrypt(gcmNonce, plainBytes, ct, tag, aad);
+
+        byte[] outBlob = new byte[12 + ct.Length + 16];
+        Buffer.BlockCopy(gcmNonce, 0, outBlob, 0, 12);
+        Buffer.BlockCopy(ct, 0, outBlob, 12, ct.Length);
+        Buffer.BlockCopy(tag, 0, outBlob, 12 + ct.Length, 16);
+
+        string plainSha256 = Convert.ToHexString(SHA256.HashData(plainBytes)).ToLowerInvariant();
+        string dataB64 = Convert.ToBase64String(outBlob);
+        string canonical = $"ElysiumX-PayloadSig-v2|{req.SlotId}|{plainSha256}|{hwid}|{sid}|{serverPubB64}|{req.Nonce ?? ""}";
+        string sig = Convert.ToBase64String(serverSigningKey.SignData(Encoding.UTF8.GetBytes(canonical), HashAlgorithmName.SHA256));
+
+        return Results.Ok(new
+        {
+            success = true,
+            slotId = req.SlotId,
+            sessionId = sid,
+            plainSha256,
+            serverPub = serverPubB64,
+            data = dataB64,
+            sig
+        });
+    }
+    catch
+    {
+        return Results.Ok(SignSimpleFailure("payload", "Failed to deliver protected module.", hwid, true, false, false, false, req.Nonce));
+    }
+    finally
+    {
+        if (plainBytes != null) CryptographicOperations.ZeroMemory(plainBytes);
+        if (shared != null) CryptographicOperations.ZeroMemory(shared);
+        if (aesKey != null) CryptographicOperations.ZeroMemory(aesKey);
+    }
+});
+
+app.MapPost("/api/v1/audit", async (ClientAuditRequest req, HttpContext ctx) =>
+{
+    var settings = repo.GetSettings();
+    string ip = GetClientIp(ctx);
+    string hwid = (req.Hwid ?? "").Trim();
+    string hwProof = (req.HwProof ?? "").Trim();
+    string sid = (req.SessionId ?? "").Trim();
+
+    var appCheck = ValidateApp(settings, req.Name, req.OwnerId, null, req.Version);
+    if (!appCheck.Ok)
+        return Results.Ok(new { success = false, message = appCheck.Error });
+    if (!ConsumeNonce(req.Nonce))
+        return Results.Ok(new { success = false, message = "Invalid nonce." });
+
+    long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+    var sess = repo.GetSession(sid);
+    if (sess is null || sess.Revoked || sess.ExpiresAt <= now)
+        return Results.Ok(new { success = false, sessionInvalid = true });
+
+    if (!string.Equals(sess.Hwid, hwid, StringComparison.OrdinalIgnoreCase) ||
+        (!string.IsNullOrEmpty(sess.HwProof) && !string.Equals(sess.HwProof, hwProof, StringComparison.OrdinalIgnoreCase)))
+    {
+        repo.RevokeSession(sid);
+        BlockRejectedHwid(hwid, "Audit relay HWID/proof mismatch", sess.Subject, ip);
+        return Results.Ok(new { success = false, sessionInvalid = true, selfDelete = true });
+    }
+
+    string type = (req.AuditType ?? "").Trim().ToLowerInvariant();
+    if (type == "login")
+    {
+        webhook.WakeBot();
+        bool isAdmin = sess.Role.Equals("admin", StringComparison.OrdinalIgnoreCase);
+        webhook.ForwardDiscordEmbed(settings.DiscordWebhook, new
+        {
+            username = "ElysiumX | Accesslog",
+            embeds = new[]
+            {
+                new
+                {
+                    title = "ElysiumX Login",
+                    description = string.Join("\n", new[]
+                    {
+                        $"**Subject** · `{(string.IsNullOrWhiteSpace(sess.Subject) ? "N/A" : sess.Subject)}`",
+                        $"**Plan** · `{(req.AuthType ?? sess.Role)}` · **Expiry** · `{(req.Expiry ?? "N/A")}`",
+                        $"**Device** · `{(req.PcName ?? "N/A")}` (`{(req.DeviceUser ?? "N/A")}`) · **IP** · `{ip}`",
+                        $"**HWID** · `{hwid}`"
+                    }),
+                    color = isAdmin ? 0xEF4444 : 0x2563EB,
+                    footer = new { text = "ElysiumX | Server Audit" },
+                    timestamp = DateTimeOffset.UtcNow.ToString("o")
+                }
+            }
+        });
+        return Results.Ok(new { success = true, kick = false, kickReason = "" });
+    }
+
+    if (type == "match-heartbeat")
+    {
+        var (kick, kickReason) = await webhook.ForwardMatchHeartbeatAsync(new
+        {
+            sessionId = sid,
+            ign = req.Ign ?? "",
+            uid = req.Uid ?? 0,
+            game = req.Game ?? "",
+            arch = req.Arch ?? "",
+            matchId = req.MatchId ?? "",
+            teamId = req.TeamId ?? 0,
+            matchMode = req.MatchMode ?? "Unknown",
+            roster = req.Roster ?? Array.Empty<string>(),
+            pcName = req.PcName ?? "",
+            username = string.IsNullOrWhiteSpace(sess.Subject) ? (req.DeviceUser ?? "") : sess.Subject,
+            hwid
+        });
+        string auditSig = Convert.ToBase64String(serverSigningKey.SignData(
+            Encoding.UTF8.GetBytes($"ElysiumX-AuditSig-v2|{(kick ? 1 : 0)}|{kickReason}|{hwid}|{sid}|{req.Nonce ?? ""}"),
+            HashAlgorithmName.SHA256));
+        return Results.Ok(new { success = true, kick, kickReason, sig = auditSig });
+    }
+
+    if (type == "match-vs" && !string.IsNullOrWhiteSpace(req.Ign) && !string.IsNullOrWhiteSpace(req.OpponentIgn))
+    {
+        webhook.ForwardDiscordEmbed(settings.DiscordWebhook, new
+        {
+            username = "ElysiumX",
+            embeds = new[]
+            {
+                new
+                {
+                    title = "Same-EXE Match Encounter",
+                    description = string.Join("\n", new[]
+                    {
+                        $"**Players** · `{req.Ign}` vs `{req.OpponentIgn}`",
+                        $"**Game** · `{(req.Game ?? "Unknown")}`",
+                        $"**Operators** · `{sess.Subject}` (`{req.PcName ?? "N/A"}`) vs `{req.OpponentUser ?? "N/A"}` (`{req.OpponentPc ?? "N/A"}`)",
+                        $"**HWID P1** · `{hwid}`",
+                        $"**HWID P2** · `{req.OpponentHwid ?? "N/A"}`"
+                    }),
+                    color = 0x2563EB,
+                    footer = new { text = "ElysiumX • Server Match Logger" },
+                    timestamp = DateTimeOffset.UtcNow.ToString("o")
+                }
+            }
+        });
+        return Results.Ok(new { success = true });
+    }
+
+    return Results.Ok(new { success = false });
 });
 
 // ---------------------------------------------------------------------------
@@ -726,9 +1111,24 @@ app.MapGet("/api/admin/hwids", (HttpContext ctx, string? search) =>
         h.Note,
         h.LastLoginAt,
         h.LastIp,
-        h.CreatedAt
+        h.CreatedAt,
+        h.ShadowBanned,
+        HasProof = !string.IsNullOrEmpty(h.HwProof),
+        DeviceAssurance = repo.GetDeviceByHwid(h.Hwid)?.Assurance ?? "unbound"
     });
     return Results.Ok(entries);
+});
+
+app.MapGet("/api/admin/tamper-events", (HttpContext ctx, int? limit) =>
+{
+    if (RequireAdmin(ctx) is null) return Results.Unauthorized();
+    return Results.Ok(repo.GetTamperEvents(limit ?? 150));
+});
+
+app.MapGet("/api/admin/watermarks", (HttpContext ctx, string? q) =>
+{
+    if (RequireAdmin(ctx) is null) return Results.Unauthorized();
+    return Results.Ok(repo.LookupWatermarks(q));
 });
 
 app.MapPost("/api/admin/hwids", (HttpContext ctx, CreateHwidRequest req) =>
@@ -907,34 +1307,103 @@ void BlockRejectedHwid(string hwid, string reason, string attemptedUser, string 
     repo.BlockHwid(hwid, reason, attemptedUser, ip);
 }
 
-(bool Ok, string Error, bool SelfDelete, bool Appended) VerifyLoginHwidPolicy(string hwid, AppSettings settings, long now)
+(bool Ok, string Error, bool SelfDelete, bool Appended, HwidEntry? Entry) VerifyLoginHwidPolicy(string hwid, AppSettings settings, long now)
 {
-    var blocked = repo.GetBlockedHwidByValue(hwid);
-    if (blocked is not null)
-        return (false, $"HWID is blocked ({blocked.Reason}). Unblock it only from the website.", true, false);
+    var wlCheck = EvaluateHwidAccess(hwid, settings, now);
+    return (wlCheck.Ok, wlCheck.Error, wlCheck.SelfDelete || !wlCheck.Ok, wlCheck.Ok, wlCheck.Entry);
+}
 
-    // Always require an active appended HWID in hwid_entries when whitelist/startup enforcement is active (default),
-    // and reflect exact hwidAppended status either way.
-    var entry = repo.GetHwidEntryByValue(hwid);
-    bool appended = entry is not null && !entry.Banned && (!entry.ExpiresAt.HasValue || entry.ExpiresAt.Value > now);
+(bool Ok, string Error) ValidateHwProofAndIp(HwidEntry entry, string hwid, string hwProof, string subject, string ip, long now)
+{
+    if (string.IsNullOrWhiteSpace(hwProof) || hwProof.Length != 64)
+        return (false, "Missing or invalid native hardware proof.");
 
-    if (settings.HwidWhitelistOnly || settings.HwidStartupEnforce)
+    if (string.IsNullOrWhiteSpace(entry.HwProof))
     {
-        var wlCheck = EvaluateHwidAccess(hwid, settings, now);
-        return (wlCheck.Ok, wlCheck.Error, wlCheck.SelfDelete, appended);
+        repo.BindHwidProofIfEmpty(entry.Id, hwProof);
+    }
+    else if (!string.Equals(entry.HwProof, hwProof, StringComparison.OrdinalIgnoreCase))
+    {
+        return (false, "HWID impersonation / machine proof mismatch.");
     }
 
-    if (entry is not null)
+    // Multi-IP anomaly check: 3+ distinct /24 IP subnets using the exact same HWID within 5 minutes
+    if (!string.IsNullOrWhiteSpace(ip) && ip != "unknown")
     {
-        if (entry.Banned)
+        int lastDot = ip.LastIndexOf('.');
+        string subnet = lastDot > 0 ? ip[..lastDot] : ip;
+        var list = hwidRecentSubnets.GetOrAdd(hwid, _ => new List<(string, long)>());
+        lock (list)
         {
-            string msg = string.IsNullOrWhiteSpace(entry.BanReason) ? "HWID is banned." : $"HWID banned: {entry.BanReason}";
-            return (false, msg, true, false);
+            list.RemoveAll(x => now - x.ts > 300);
+            if (!list.Any(x => x.subnet == subnet))
+                list.Add((subnet, now));
+            if (list.Count >= 3)
+                return (false, "Suspicious multi-IP activity detected for HWID.");
         }
-        if (entry.ExpiresAt.HasValue && entry.ExpiresAt.Value <= now)
-            return (false, "HWID access expired. Contact admin to renew.", true, false);
     }
-    return (true, "", false, appended);
+    return (true, "");
+}
+
+(bool Ok, string Error) VerifyOrBindDeviceKey(
+    string hwid, string hwProof, string? devicePubB64, string? challenge,
+    string? deviceSigB64, uint deviceAssurance, string? nonce)
+{
+    if (string.IsNullOrWhiteSpace(devicePubB64) || string.IsNullOrWhiteSpace(challenge) || string.IsNullOrWhiteSpace(deviceSigB64))
+        return (false, "Hardware TPM/device signature is required.");
+
+    if (!repo.ConsumeChallenge(challenge))
+        return (false, "Expired or replayed device challenge.");
+
+    try
+    {
+        byte[] pubBlob = Convert.FromBase64String(devicePubB64.Trim());
+        // BCRYPT_ECCPUBLIC_BLOB: [magic(4)][cbKey(4)][X(32)][Y(32)] = 72 bytes
+        if (pubBlob.Length != 72) return (false, "Invalid device public key format.");
+        int cbKey = BitConverter.ToInt32(pubBlob, 4);
+        if (cbKey != 32) return (false, "Invalid device key size.");
+
+        var ecp = new ECParameters
+        {
+            Curve = ECCurve.NamedCurves.nistP256,
+            Q = new ECPoint
+            {
+                X = pubBlob.AsSpan(8, 32).ToArray(),
+                Y = pubBlob.AsSpan(40, 32).ToArray()
+            }
+        };
+        using var deviceEc = ECDsa.Create(ecp);
+        byte[] msgBytes = Encoding.UTF8.GetBytes($"{challenge.Trim()}|{hwid}|{hwProof}|{nonce ?? ""}");
+        byte[] sigBytes = Convert.FromBase64String(deviceSigB64.Trim());
+        if (!deviceEc.VerifyData(msgBytes, sigBytes, HashAlgorithmName.SHA256))
+            return (false, "Device cryptographic challenge failed.");
+
+        string cleanPub = devicePubB64.Trim();
+        string assuranceLabel = deviceAssurance == 2 ? "tpm2" : "dpapi-soft";
+        var existing = repo.GetDeviceByHwid(hwid);
+        if (existing is null)
+        {
+            repo.BindDeviceKey(hwid, cleanPub, assuranceLabel);
+        }
+        else if (existing.Revoked)
+        {
+            return (false, "Bound device key has been revoked.");
+        }
+        else if (!string.Equals(existing.DevicePub, cleanPub, StringComparison.Ordinal))
+        {
+            return (false, "Device TPM key mismatch (copied to another PC).");
+        }
+        else
+        {
+            bgWriteQueue.Writer.TryWrite(() => repo.TouchDeviceLastSeen(existing.Id));
+        }
+
+        return (true, "");
+    }
+    catch
+    {
+        return (false, "Invalid device cryptographic signature.");
+    }
 }
 
 (bool Ok, string Error, bool SelfDelete, HwidEntry? Entry, bool Blocked) EvaluateHwidAccess(string hwid, AppSettings settings, long now)
@@ -965,10 +1434,17 @@ void BlockRejectedHwid(string hwid, string reason, string attemptedUser, string 
 static (bool Ok, string Error) ValidateApp(AppSettings settings, string? name, string? ownerId, string? secret, string? version)
 {
     if (!string.Equals((name ?? "").Trim(), settings.AppName, StringComparison.Ordinal) ||
-        !string.Equals((ownerId ?? "").Trim(), settings.OwnerId, StringComparison.Ordinal) ||
-        !string.Equals((secret ?? "").Trim(), settings.AppSecret, StringComparison.Ordinal))
+        !string.Equals((ownerId ?? "").Trim(), settings.OwnerId, StringComparison.Ordinal))
     {
         return (false, "Invalid application credentials.");
+    }
+
+    // Reject the leaked legacy shared secret if an outdated or fake script tries replaying it.
+    string trimmedSecret = (secret ?? "").Trim();
+    if (!string.IsNullOrEmpty(trimmedSecret) &&
+        string.Equals(trimmedSecret, "fb851f2397b84fa5774b591c6860c12f473a746735781385", StringComparison.OrdinalIgnoreCase))
+    {
+        return (false, "Client build outdated. Please download latest version.");
     }
 
     if (settings.MaintenanceMode)
@@ -1037,23 +1513,156 @@ static byte[] LoadPayloadMasterKey()
         }
         catch { }
     }
-    return Convert.FromBase64String("qDWBtV7sNtgrrl0Wp0XXYgR8b029oQazI5Q7zSnwIf0=");
+    return Convert.FromBase64String("ysvUDpw2F6uZvQ/Py31dEj/h+N4b8ZJOei9ryLBCjlE=");
 }
 
-static string WrapPayloadKey(byte[] masterKey, string appSecret, string route, string hwid, string? nonce)
+static ECDsa LoadServerSigningKey()
 {
-    byte[] wrapKey = SHA256.HashData(Encoding.UTF8.GetBytes($"{appSecret}|{route}|{hwid}|{nonce ?? ""}|ElysiumX-KeyWrap-v1"));
-    byte[] wrapped = new byte[32];
-    for (int i = 0; i < 32; i++)
-        wrapped[i] = (byte)(masterKey[i] ^ wrapKey[i]);
-    return Convert.ToBase64String(wrapped);
+    string? env = Environment.GetEnvironmentVariable("SIGNING_PRIVATE_KEY");
+    string privB64 = !string.IsNullOrWhiteSpace(env)
+        ? env.Trim()
+        : "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgiMwUPhBfoNto5N5Ehyx0x4UaBiLIDXjCcHwbj3rgfXChRANCAASjqXpXCCRTIG3OmHC8Of7HpncdWmy7Jp3uDHGOua15oeTJqu7drCufYQtbqsRUS2ZZreDmgGGgmO5E1F3MAIdu";
+    var ecdsa = ECDsa.Create();
+    ecdsa.ImportPkcs8PrivateKey(Convert.FromBase64String(privB64), out _);
+    return ecdsa;
 }
 
-static string SignClientResponse(
-    string appSecret, string route, bool success, bool hwidAuthorized, bool hwidAppended, string hwid,
-    bool isAdmin, string expiry, string username, string payloadKey, string? nonce)
+object SignSimpleFailure(
+    string route, string message, string hwid, bool hwidAppended, bool hwidAuthorized,
+    bool hwidUnauthorized, bool hwidBlocked, string? nonce, bool selfDelete = false)
 {
-    byte[] key = Encoding.UTF8.GetBytes($"{appSecret}|{nonce ?? ""}|ElysiumX-Sig-v1");
-    byte[] data = Encoding.UTF8.GetBytes($"{route}|{(success ? 1 : 0)}|{(hwidAuthorized ? 1 : 0)}|{(hwidAppended ? 1 : 0)}|{hwid}|{(isAdmin ? 1 : 0)}|{expiry}|{username}|{payloadKey}");
-    return Convert.ToBase64String(HMACSHA256.HashData(key, data));
+    long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+    string sig = SignClientResponseEcdsa(
+        serverSigningKey, route, false, hwidAuthorized, hwidAppended, hwid, "",
+        false, "N/A", "", "", now, 0, "", "", nonce);
+    return new
+    {
+        success = false,
+        message,
+        hwidAppended,
+        hwidAuthorized,
+        hwidUnauthorized,
+        hwidBlocked,
+        selfDelete,
+        issuedAt = now,
+        expiresAt = 0L,
+        sig
+    };
+}
+
+object BuildSignedAuthSuccess(
+    string route, AppSettings settings, string hwid, string hwProof, string username, string role, bool isAdmin,
+    string expiryText, long expiryUnix, string? clientPubB64, string? nonce, long now, string ip,
+    string message, string? existingSessionId = null, bool shadowBan = false)
+{
+    string sessionId = string.IsNullOrWhiteSpace(existingSessionId)
+        ? Guid.NewGuid().ToString("N")
+        : existingSessionId;
+    long sessionExp = now + SessionTtlSeconds;
+
+    // Layer H Shadow-Ban: issue a decoy master key so HTTP 200 succeeds cleanly while core fails downstream.
+    byte[] effectiveKey = shadowBan ? RandomNumberGenerator.GetBytes(32) : payloadMasterKey;
+    if (!TryWrapPayloadWithEcdh(effectiveKey, clientPubB64, route, hwid, sessionId, nonce, out string serverPubB64, out string wrappedKeyB64))
+    {
+        return SignSimpleFailure(route, "Invalid client ECDH handshake.", hwid, true, false, false, false, nonce);
+    }
+
+    if (string.IsNullOrWhiteSpace(existingSessionId))
+        repo.CreateSession(sessionId, username, role, hwid, now, sessionExp, ip, hwProof);
+
+    string sig = SignClientResponseEcdsa(
+        serverSigningKey, route, true, true, true, hwid, hwProof, isAdmin, expiryText, username,
+        sessionId, now, sessionExp, serverPubB64, wrappedKeyB64, nonce);
+
+    return new
+    {
+        success = true,
+        message,
+        appName = settings.AppName,
+        version = settings.Version,
+        username,
+        role,
+        isAdmin,
+        expiry = expiryText,
+        expiryUnix,
+        hwidAppended = true,
+        hwidAuthorized = true,
+        hwidUnauthorized = false,
+        hwidBlocked = false,
+        selfDelete = false,
+        sessionId,
+        issuedAt = now,
+        expiresAt = sessionExp,
+        serverPub = serverPubB64,
+        payloadKey = wrappedKeyB64,
+        sig
+    };
+}
+
+static bool TryWrapPayloadWithEcdh(
+    byte[] masterKey, string? clientPubB64, string route, string hwid, string sessionId, string? nonce,
+    out string serverPubB64, out string wrappedB64)
+{
+    serverPubB64 = "";
+    wrappedB64 = "";
+    if (string.IsNullOrWhiteSpace(clientPubB64)) return false;
+
+    byte[]? shared = null;
+    byte[]? wrapKey = null;
+    byte[] plain64 = new byte[64];
+    try
+    {
+        byte[] clientPubBytes = Convert.FromBase64String(clientPubB64.Trim());
+        using var clientEcdh = ECDiffieHellman.Create();
+        clientEcdh.ImportSubjectPublicKeyInfo(clientPubBytes, out _);
+
+        using var serverEcdh = ECDiffieHellman.Create(ECCurve.NamedCurves.nistP256);
+        serverPubB64 = Convert.ToBase64String(serverEcdh.ExportSubjectPublicKeyInfo());
+
+        shared = serverEcdh.DeriveKeyFromHash(clientEcdh.PublicKey, HashAlgorithmName.SHA256);
+        wrapKey = HKDF.DeriveKey(
+            HashAlgorithmName.SHA256,
+            shared,
+            32,
+            Encoding.UTF8.GetBytes($"{sessionId}|{nonce ?? ""}"),
+            Encoding.UTF8.GetBytes("ElysiumX-Core-v2"));
+
+        Buffer.BlockCopy(masterKey, 0, plain64, 0, 32);
+        RandomNumberGenerator.Fill(plain64.AsSpan(32, 32)); // per-session secret
+
+        byte[] gcmNonce = RandomNumberGenerator.GetBytes(12);
+        byte[] ct = new byte[64];
+        byte[] tag = new byte[16];
+        byte[] aad = Encoding.UTF8.GetBytes($"{route}|{hwid}|{sessionId}|{nonce ?? ""}");
+
+        using (var aesGcm = new AesGcm(wrapKey, 16))
+            aesGcm.Encrypt(gcmNonce, plain64, ct, tag, aad);
+
+        byte[] outBuf = new byte[12 + 64 + 16];
+        Buffer.BlockCopy(gcmNonce, 0, outBuf, 0, 12);
+        Buffer.BlockCopy(ct, 0, outBuf, 12, 64);
+        Buffer.BlockCopy(tag, 0, outBuf, 76, 16);
+        wrappedB64 = Convert.ToBase64String(outBuf);
+        return true;
+    }
+    catch
+    {
+        return false;
+    }
+    finally
+    {
+        CryptographicOperations.ZeroMemory(plain64);
+        if (shared != null) CryptographicOperations.ZeroMemory(shared);
+        if (wrapKey != null) CryptographicOperations.ZeroMemory(wrapKey);
+    }
+}
+
+static string SignClientResponseEcdsa(
+    ECDsa signingKey, string route, bool success, bool hwidAuthorized, bool hwidAppended, string hwid, string hwProof,
+    bool isAdmin, string expiry, string username, string sessionId, long issuedAt, long expiresAt,
+    string serverPubB64, string payloadKey, string? nonce)
+{
+    string canonical = $"ElysiumX-Sig-v2|{route}|{(success ? 1 : 0)}|{(hwidAuthorized ? 1 : 0)}|{(hwidAppended ? 1 : 0)}|{hwid}|{hwProof}|{(isAdmin ? 1 : 0)}|{expiry}|{username}|{sessionId}|{issuedAt}|{expiresAt}|{serverPubB64}|{payloadKey}|{nonce ?? ""}";
+    byte[] sig = signingKey.SignData(Encoding.UTF8.GetBytes(canonical), HashAlgorithmName.SHA256);
+    return Convert.ToBase64String(sig);
 }

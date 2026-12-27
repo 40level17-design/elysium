@@ -8,6 +8,8 @@ const state = {
   hwidFilter: 'all',
   blockedHwids: [],
   logs: [],
+  tamperEvents: [],
+  watermarks: [],
   app: null,
   secretVisible: false,
   livePoll: true,
@@ -325,7 +327,7 @@ $('toggle-secret-btn').addEventListener('click', () => {
 
 function getCSharpSnippet() {
   if (!state.app) return '';
-  return `public static api KeyAuthApp = new api(\n    name: "${state.app.appName}",\n    ownerid: "${state.app.ownerId}",\n    secret: "${state.app.appSecret}",\n    version: "${state.app.version}",\n    endpoint: "${window.location.origin}/api/v1"\n);`;
+  return `public static api KeyAuthApp = new api(\n    name: "${state.app.appName}",\n    ownerid: "${state.app.ownerId}",\n    version: "${state.app.version}",\n    endpoint: "${window.location.origin}/api/v1"\n);`;
 }
 
 function getCurlSnippet() {
@@ -1078,12 +1080,20 @@ function renderHwids() {
       ? `<span class="tag tag-blue">Admin</span>`
       : `<span class="tag tag-neutral">Client</span>`;
 
+    const secBadges = [
+      h.deviceAssurance === 'tpm2' ? `<span class="tag tag-green" title="Hardware TPM 2.0 bound">TPM2</span>`
+        : (h.deviceAssurance === 'dpapi' ? `<span class="tag tag-blue" title="Software DPAPI bound">DPAPI</span>` : ''),
+      h.hasProof ? `<span class="tag tag-neutral" title="Hardware CPU+Disk proof bound">Proof</span>` : '',
+      h.shadowBanned ? `<span class="tag tag-amber" title="Shadow-banned: receives decoy key">Shadow</span>` : ''
+    ].filter(Boolean).join(' ');
+
     return `
       <tr>
         <td data-label="HWID">
           <div>
             <code class="truncate" title="${escapeHtml(h.hwid)}">${escapeHtml(h.hwid)}</code>
             <button class="mini-btn" onclick="copyText('${escapeHtml(h.hwid)}')">Copy</button>
+            ${secBadges ? `<div style="margin-top:4px;display:flex;gap:4px;flex-wrap:wrap;">${secBadges}</div>` : ''}
             ${h.note ? `<div class="muted text-xs">${escapeHtml(h.note)}</div>` : ''}
           </div>
         </td>
@@ -1263,6 +1273,18 @@ window.openEditHwid = (id) => {
         <input id="eh-lifetime" type="checkbox" ${!h.expiresAt ? 'checked' : ''} />
         <span>Set Lifetime access</span>
       </label>
+      <label class="check-row">
+        <input id="eh-reset-proof" type="checkbox" />
+        <span>Reset bound hardware proof (allow next login from a new PC/OS)</span>
+      </label>
+      <label class="check-row">
+        <input id="eh-reset-device" type="checkbox" />
+        <span>Reset bound TPM 2.0 device key</span>
+      </label>
+      <label class="check-row">
+        <input id="eh-shadow-ban" type="checkbox" ${h.shadowBanned ? 'checked' : ''} />
+        <span>Shadow-Ban (silently return decoy keys instead of explicit ban)</span>
+      </label>
       <button type="submit" class="btn btn-primary btn-full">Save Changes</button>
     </form>
   `);
@@ -1278,6 +1300,9 @@ window.openEditHwid = (id) => {
           role: $('eh-role').value,
           addDays: addDays !== 0 ? addDays : null,
           makeLifetime: $('eh-lifetime').checked,
+          resetProof: $('eh-reset-proof').checked,
+          resetDevice: $('eh-reset-device').checked,
+          shadowBanned: $('eh-shadow-ban').checked,
           note: $('eh-note').value
         })
       });
@@ -1327,10 +1352,60 @@ window.deleteHwid = async (id, hwid) => {
 $('btn-add-hwid').addEventListener('click', openAddHwidModal);
 $('quick-add-hwid').addEventListener('click', openAddHwidModal);
 
-// Logs
+// Logs & Security Intel
 async function loadLogs() {
   state.logs = await api('/api/admin/logs?limit=150');
   renderLogs();
+  await Promise.all([loadWatermarks(), loadTamperEvents()]);
+}
+
+async function loadWatermarks() {
+  const q = encodeURIComponent($('watermark-search')?.value.trim() || '');
+  state.watermarks = await api(`/api/admin/watermarks?q=${q}`);
+  renderWatermarks();
+}
+
+function renderWatermarks() {
+  const tbody = $('watermarks-tbody');
+  if (!tbody) return;
+  if (!state.watermarks.length) {
+    tbody.innerHTML = `<tr class="empty-row"><td colspan="6"><div class="empty-state"><div class="empty-title">No Watermarks Recorded</div><div class="empty-sub">Delivered .so payloads and their EXWM leak-tracing canaries will appear here.</div></div></td></tr>`;
+    return;
+  }
+  tbody.innerHTML = state.watermarks.map(w => `
+    <tr>
+      <td data-label="Issued" class="muted text-xs">${fmtDate(w.createdAt)}</td>
+      <td data-label="Slot"><span class="mono-tag">slot_${w.slotId}</span></td>
+      <td data-label="Subject"><strong>${escapeHtml(w.subject || '-')}</strong></td>
+      <td data-label="HWID"><code class="truncate">${escapeHtml(w.hwid || '-')}</code></td>
+      <td data-label="Canary"><code class="truncate" title="${escapeHtml(w.canary)}">${escapeHtml(w.canary)}</code> <button class="mini-btn" onclick="copyText('${escapeHtml(w.canary)}')">Copy</button></td>
+      <td data-label="ELF SHA-256"><code class="truncate" title="${escapeHtml(w.elfSha256)}">${escapeHtml(w.elfSha256)}</code></td>
+    </tr>
+  `).join('');
+}
+
+async function loadTamperEvents() {
+  state.tamperEvents = await api('/api/admin/tamper-events?limit=100');
+  renderTamperEvents();
+}
+
+function renderTamperEvents() {
+  const tbody = $('tamper-tbody');
+  if (!tbody) return;
+  if (!state.tamperEvents.length) {
+    tbody.innerHTML = `<tr class="empty-row"><td colspan="6"><div class="empty-state"><div class="empty-title">No Tamper Alerts</div><div class="empty-sub">Runtime integrity / debugger / JIT tamper reports will appear here automatically.</div></div></td></tr>`;
+    return;
+  }
+  tbody.innerHTML = state.tamperEvents.map(t => `
+    <tr>
+      <td data-label="Time" class="muted text-xs">${fmtDate(t.createdAt)}</td>
+      <td data-label="Reason"><span class="tag tag-red">${escapeHtml(t.reason || 'tamper')}</span></td>
+      <td data-label="Flags"><code>0x${(t.detailCode >>> 0).toString(16)}</code></td>
+      <td data-label="IP" class="muted text-xs">${escapeHtml(t.ip || '-')}</td>
+      <td data-label="HWID Hash"><code class="truncate" title="${escapeHtml(t.hwidHash)}">${escapeHtml(t.hwidHash || '-')}</code></td>
+      <td data-label="Session"><code class="truncate">${escapeHtml(t.sessionId || '-')}</code></td>
+    </tr>
+  `).join('');
 }
 
 function renderLogs() {
@@ -1364,6 +1439,9 @@ function renderLogs() {
 
 $('logs-search').addEventListener('input', renderLogs);
 $('refresh-logs-btn').addEventListener('click', loadLogs);
+$('watermark-search')?.addEventListener('input', loadWatermarks);
+$('refresh-watermarks-btn')?.addEventListener('click', loadWatermarks);
+$('refresh-tamper-btn')?.addEventListener('click', loadTamperEvents);
 $('clear-logs-btn').addEventListener('click', async () => {
   const ok = await confirmDialog({
     title: 'Clear Audit Logs',

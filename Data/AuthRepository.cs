@@ -108,7 +108,8 @@ public sealed class AuthRepository
                 note TEXT NOT NULL DEFAULT '',
                 last_login_at BIGINT NULL,
                 last_ip TEXT NOT NULL DEFAULT '',
-                created_at BIGINT NOT NULL
+                created_at BIGINT NOT NULL,
+                hw_proof TEXT NOT NULL DEFAULT ''
             );
 
             CREATE TABLE IF NOT EXISTS license_keys (
@@ -137,7 +138,8 @@ public sealed class AuthRepository
                 note TEXT NOT NULL DEFAULT '',
                 last_login_at BIGINT NULL,
                 last_ip TEXT NOT NULL DEFAULT '',
-                created_at BIGINT NOT NULL
+                created_at BIGINT NOT NULL,
+                hw_proof TEXT NOT NULL DEFAULT ''
             );
 
             CREATE TABLE IF NOT EXISTS blocked_hwids (
@@ -149,6 +151,56 @@ public sealed class AuthRepository
                 attempt_count INTEGER NOT NULL DEFAULT 1,
                 blocked_at BIGINT NOT NULL,
                 last_attempt_at BIGINT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS auth_sessions (
+                session_id TEXT PRIMARY KEY,
+                subject TEXT NOT NULL DEFAULT '',
+                role TEXT NOT NULL DEFAULT 'client',
+                hwid TEXT NOT NULL DEFAULT '',
+                issued_at BIGINT NOT NULL,
+                expires_at BIGINT NOT NULL,
+                revoked INTEGER NOT NULL DEFAULT 0,
+                last_seen_at BIGINT NOT NULL,
+                last_ip TEXT NOT NULL DEFAULT '',
+                hw_proof TEXT NOT NULL DEFAULT '',
+                manifest_hash TEXT NOT NULL DEFAULT ''
+            );
+
+            CREATE TABLE IF NOT EXISTS auth_devices (
+                id {idCol},
+                hwid TEXT NOT NULL UNIQUE,
+                device_pub TEXT NOT NULL,
+                assurance TEXT NOT NULL DEFAULT 'tpm2',
+                created_at BIGINT NOT NULL,
+                last_seen_at BIGINT NOT NULL,
+                revoked INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS auth_challenges (
+                challenge TEXT PRIMARY KEY,
+                expires_at BIGINT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS tamper_events (
+                id {idCol},
+                hwid_hash TEXT NOT NULL DEFAULT '',
+                session_id TEXT NOT NULL DEFAULT '',
+                reason TEXT NOT NULL DEFAULT '',
+                detail_code INTEGER NOT NULL DEFAULT 0,
+                ip TEXT NOT NULL DEFAULT '',
+                created_at BIGINT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS so_watermarks (
+                id {idCol},
+                slot_id INTEGER NOT NULL,
+                subject TEXT NOT NULL DEFAULT '',
+                hwid TEXT NOT NULL DEFAULT '',
+                session_id TEXT NOT NULL DEFAULT '',
+                canary TEXT NOT NULL,
+                elf_sha256 TEXT NOT NULL DEFAULT '',
+                created_at BIGINT NOT NULL
             );
 
             CREATE TABLE IF NOT EXISTS auth_logs (
@@ -173,12 +225,17 @@ public sealed class AuthRepository
         }
 
         EnsureSettingsColumns(conn);
+        EnsureColumn(conn, "hwid_entries", "hw_proof", "TEXT NOT NULL DEFAULT ''");
+        EnsureColumn(conn, "hwid_entries", "shadow_banned", "INTEGER NOT NULL DEFAULT 0");
+        EnsureColumn(conn, "auth_sessions", "hw_proof", "TEXT NOT NULL DEFAULT ''");
+        EnsureColumn(conn, "auth_sessions", "manifest_hash", "TEXT NOT NULL DEFAULT ''");
 
         Execute(conn, @"
             CREATE INDEX IF NOT EXISTS idx_auth_users_lower_username ON auth_users (LOWER(username));
             CREATE INDEX IF NOT EXISTS idx_license_keys_lower_key ON license_keys (LOWER(license_key));
             CREATE INDEX IF NOT EXISTS idx_hwid_entries_lower_hwid ON hwid_entries (LOWER(hwid));
             CREATE INDEX IF NOT EXISTS idx_blocked_hwids_lower_hwid ON blocked_hwids (LOWER(hwid));
+            CREATE INDEX IF NOT EXISTS idx_auth_sessions_hwid ON auth_sessions (LOWER(hwid));
             CREATE INDEX IF NOT EXISTS idx_auth_logs_created_at ON auth_logs (created_at);
         ");
 
@@ -329,6 +386,24 @@ public sealed class AuthRepository
             if (!existing.Contains(name))
                 Execute(conn, $"ALTER TABLE app_settings ADD COLUMN {name} INTEGER NOT NULL DEFAULT {defVal}");
         }
+    }
+
+    private void EnsureColumn(DbConnection conn, string table, string column, string sqlType)
+    {
+        if (_isPostgres)
+        {
+            Execute(conn, $"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {column} {sqlType}");
+            return;
+        }
+        var existing = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        using (var cmd = CreateCommand(conn, $"PRAGMA table_info({table})"))
+        using (var r = cmd.ExecuteReader())
+        {
+            while (r.Read())
+                existing.Add(r.GetString(r.GetOrdinal("name")));
+        }
+        if (!existing.Contains(column))
+            Execute(conn, $"ALTER TABLE {table} ADD COLUMN {column} {sqlType}");
     }
 
     public void UpdateSettings(UpdateSettingsRequest req)
@@ -797,6 +872,8 @@ public sealed class AuthRepository
         bool banned = req.Banned ?? existing.Banned;
         string banReason = req.BanReason ?? existing.BanReason;
         string note = req.Note ?? existing.Note;
+        bool shadowBanned = req.ShadowBanned ?? existing.ShadowBanned;
+        bool resetProof = req.ResetProof == true || !string.Equals(hwid, existing.Hwid, StringComparison.OrdinalIgnoreCase);
 
         using var conn = OpenConnection();
         Execute(conn, @"
@@ -806,7 +883,9 @@ public sealed class AuthRepository
                 expires_at = @exp,
                 banned = @banned,
                 ban_reason = @reason,
-                note = @note
+                note = @note,
+                shadow_banned = @sb,
+                hw_proof = CASE WHEN @rst = 1 THEN '' ELSE hw_proof END
             WHERE id = @id",
             ("@h", hwid),
             ("@role", role),
@@ -814,9 +893,22 @@ public sealed class AuthRepository
             ("@banned", banned ? 1 : 0),
             ("@reason", banReason.Trim()),
             ("@note", note.Trim()),
+            ("@sb", shadowBanned ? 1 : 0),
+            ("@rst", resetProof ? 1 : 0),
             ("@id", id)
         );
+        if (req.ResetDevice == true)
+            Execute(conn, "DELETE FROM auth_devices WHERE LOWER(hwid) = LOWER(@h)", ("@h", existing.Hwid));
         return GetHwidEntryById(id);
+    }
+
+    public void BindHwidProofIfEmpty(long id, string hwProof)
+    {
+        if (string.IsNullOrWhiteSpace(hwProof)) return;
+        using var conn = OpenConnection();
+        Execute(conn,
+            "UPDATE hwid_entries SET hw_proof = @p WHERE id = @id AND (hw_proof IS NULL OR hw_proof = '')",
+            ("@p", hwProof.Trim()), ("@id", id));
     }
 
     public bool DeleteHwidEntry(long id)
@@ -878,6 +970,8 @@ public sealed class AuthRepository
         string cleanIp = (ip ?? "").Trim();
 
         using var conn = OpenConnection();
+        Execute(conn, "UPDATE auth_sessions SET revoked = 1 WHERE LOWER(hwid) = LOWER(@h)", ("@h", cleanHwid));
+
         int updated = Execute(conn, @"
             UPDATE blocked_hwids SET
                 reason = @reason,
@@ -946,6 +1040,202 @@ public sealed class AuthRepository
         }
 
         return existing;
+    }
+
+    public void CreateSession(string sessionId, string subject, string role, string hwid, long issuedAt, long expiresAt, string ip, string hwProof = "", string manifestHash = "")
+    {
+        using var conn = OpenConnection();
+        Execute(conn, "DELETE FROM auth_sessions WHERE expires_at < @old OR revoked = 1", ("@old", issuedAt - 86400));
+        Execute(conn, @"
+            INSERT INTO auth_sessions (session_id, subject, role, hwid, issued_at, expires_at, revoked, last_seen_at, last_ip, hw_proof, manifest_hash)
+            VALUES (@sid, @sub, @role, @h, @iat, @exp, 0, @iat, @ip, @hp, @mh)",
+            ("@sid", sessionId),
+            ("@sub", subject ?? ""),
+            ("@role", role ?? "client"),
+            ("@h", hwid ?? ""),
+            ("@iat", issuedAt),
+            ("@exp", expiresAt),
+            ("@ip", ip ?? ""),
+            ("@hp", hwProof ?? ""),
+            ("@mh", manifestHash ?? "")
+        );
+    }
+
+    public AuthSession? GetSession(string sessionId)
+    {
+        if (string.IsNullOrWhiteSpace(sessionId)) return null;
+        using var conn = OpenConnection();
+        using var cmd = CreateCommand(conn, "SELECT * FROM auth_sessions WHERE session_id = @sid LIMIT 1", ("@sid", sessionId.Trim()));
+        using var r = cmd.ExecuteReader();
+        if (!r.Read()) return null;
+        int hpOrd = r.GetOrdinal("hw_proof");
+        int mhOrd = r.GetOrdinal("manifest_hash");
+        return new AuthSession(
+            r.GetString(r.GetOrdinal("session_id")),
+            r.GetString(r.GetOrdinal("subject")),
+            r.GetString(r.GetOrdinal("role")),
+            r.GetString(r.GetOrdinal("hwid")),
+            r.GetInt64(r.GetOrdinal("issued_at")),
+            r.GetInt64(r.GetOrdinal("expires_at")),
+            r.GetInt32(r.GetOrdinal("revoked")) == 1,
+            r.GetInt64(r.GetOrdinal("last_seen_at")),
+            r.GetString(r.GetOrdinal("last_ip")),
+            r.IsDBNull(hpOrd) ? "" : r.GetString(hpOrd),
+            r.IsDBNull(mhOrd) ? "" : r.GetString(mhOrd)
+        );
+    }
+
+    public void UpdateSessionManifestHash(string sessionId, string manifestHash)
+    {
+        if (string.IsNullOrWhiteSpace(sessionId)) return;
+        using var conn = OpenConnection();
+        Execute(conn, "UPDATE auth_sessions SET manifest_hash = @mh WHERE session_id = @sid",
+            ("@mh", manifestHash ?? ""), ("@sid", sessionId.Trim()));
+    }
+
+    public void CreateChallenge(string challenge, long expiresAt)
+    {
+        using var conn = OpenConnection();
+        long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        Execute(conn, "DELETE FROM auth_challenges WHERE expires_at < @now", ("@now", now));
+        Execute(conn, "INSERT INTO auth_challenges (challenge, expires_at) VALUES (@c, @exp)",
+            ("@c", challenge), ("@exp", expiresAt));
+    }
+
+    public bool ConsumeChallenge(string challenge)
+    {
+        if (string.IsNullOrWhiteSpace(challenge)) return false;
+        using var conn = OpenConnection();
+        long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        using var cmd = CreateCommand(conn, "SELECT expires_at FROM auth_challenges WHERE challenge = @c LIMIT 1", ("@c", challenge.Trim()));
+        object? val = cmd.ExecuteScalar();
+        if (val is null || val == DBNull.Value) return false;
+        long exp = Convert.ToInt64(val);
+        Execute(conn, "DELETE FROM auth_challenges WHERE challenge = @c", ("@c", challenge.Trim()));
+        return exp >= now;
+    }
+
+    public DeviceKey? GetDeviceByHwid(string hwid)
+    {
+        if (string.IsNullOrWhiteSpace(hwid)) return null;
+        using var conn = OpenConnection();
+        using var cmd = CreateCommand(conn, "SELECT * FROM auth_devices WHERE LOWER(hwid) = LOWER(@h) LIMIT 1", ("@h", hwid.Trim()));
+        using var r = cmd.ExecuteReader();
+        if (!r.Read()) return null;
+        return new DeviceKey(
+            r.GetInt64(r.GetOrdinal("id")),
+            r.GetString(r.GetOrdinal("hwid")),
+            r.GetString(r.GetOrdinal("device_pub")),
+            r.GetString(r.GetOrdinal("assurance")),
+            r.GetInt64(r.GetOrdinal("created_at")),
+            r.GetInt64(r.GetOrdinal("last_seen_at")),
+            r.GetInt32(r.GetOrdinal("revoked")) == 1
+        );
+    }
+
+    public void BindDeviceKey(string hwid, string devicePub, string assurance)
+    {
+        long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        using var conn = OpenConnection();
+        int updated = Execute(conn,
+            "UPDATE auth_devices SET device_pub = @p, assurance = @a, last_seen_at = @now, revoked = 0 WHERE LOWER(hwid) = LOWER(@h)",
+            ("@p", devicePub), ("@a", assurance), ("@now", now), ("@h", hwid.Trim()));
+        if (updated > 0) return;
+        Execute(conn, @"
+            INSERT INTO auth_devices (hwid, device_pub, assurance, created_at, last_seen_at, revoked)
+            VALUES (@h, @p, @a, @now, @now, 0)",
+            ("@h", hwid.Trim()), ("@p", devicePub), ("@a", assurance), ("@now", now));
+    }
+
+    public void TouchDeviceLastSeen(long id)
+    {
+        long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        using var conn = OpenConnection();
+        Execute(conn, "UPDATE auth_devices SET last_seen_at = @now WHERE id = @id", ("@now", now), ("@id", id));
+    }
+
+    public void AddTamperEvent(string hwidHash, string sessionId, string reason, int detailCode, string ip)
+    {
+        long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        using var conn = OpenConnection();
+        Execute(conn, @"
+            INSERT INTO tamper_events (hwid_hash, session_id, reason, detail_code, ip, created_at)
+            VALUES (@hh, @sid, @r, @dc, @ip, @now)",
+            ("@hh", hwidHash), ("@sid", sessionId ?? ""), ("@r", reason ?? ""), ("@dc", detailCode), ("@ip", ip ?? ""), ("@now", now));
+    }
+
+    public List<TamperEvent> GetTamperEvents(int limit = 100)
+    {
+        using var conn = OpenConnection();
+        using var cmd = CreateCommand(conn, "SELECT * FROM tamper_events ORDER BY id DESC LIMIT @lim", ("@lim", Math.Clamp(limit, 1, 500)));
+        var list = new List<TamperEvent>();
+        using var r = cmd.ExecuteReader();
+        while (r.Read())
+        {
+            list.Add(new TamperEvent(
+                r.GetInt64(r.GetOrdinal("id")),
+                r.GetString(r.GetOrdinal("hwid_hash")),
+                r.GetString(r.GetOrdinal("session_id")),
+                r.GetString(r.GetOrdinal("reason")),
+                r.GetInt32(r.GetOrdinal("detail_code")),
+                r.GetString(r.GetOrdinal("ip")),
+                r.GetInt64(r.GetOrdinal("created_at"))
+            ));
+        }
+        return list;
+    }
+
+    public void AddWatermark(int slotId, string subject, string hwid, string sessionId, string canaryHex, string elfSha256)
+    {
+        long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        using var conn = OpenConnection();
+        Execute(conn, @"
+            INSERT INTO so_watermarks (slot_id, subject, hwid, session_id, canary, elf_sha256, created_at)
+            VALUES (@sl, @sub, @h, @sid, @c, @sha, @now)",
+            ("@sl", slotId), ("@sub", subject ?? ""), ("@h", hwid ?? ""), ("@sid", sessionId ?? ""),
+            ("@c", canaryHex), ("@sha", elfSha256 ?? ""), ("@now", now));
+    }
+
+    public List<SoWatermark> LookupWatermarks(string? query = null)
+    {
+        using var conn = OpenConnection();
+        string sql = string.IsNullOrWhiteSpace(query)
+            ? "SELECT * FROM so_watermarks ORDER BY id DESC LIMIT 100"
+            : "SELECT * FROM so_watermarks WHERE LOWER(canary) LIKE @q OR LOWER(elf_sha256) LIKE @q OR LOWER(hwid) LIKE @q OR LOWER(subject) LIKE @q ORDER BY id DESC LIMIT 100";
+        using var cmd = string.IsNullOrWhiteSpace(query)
+            ? CreateCommand(conn, sql)
+            : CreateCommand(conn, sql, ("@q", $"%{query.Trim().ToLowerInvariant()}%"));
+        var list = new List<SoWatermark>();
+        using var r = cmd.ExecuteReader();
+        while (r.Read())
+        {
+            list.Add(new SoWatermark(
+                r.GetInt64(r.GetOrdinal("id")),
+                r.GetInt32(r.GetOrdinal("slot_id")),
+                r.GetString(r.GetOrdinal("subject")),
+                r.GetString(r.GetOrdinal("hwid")),
+                r.GetString(r.GetOrdinal("session_id")),
+                r.GetString(r.GetOrdinal("canary")),
+                r.GetString(r.GetOrdinal("elf_sha256")),
+                r.GetInt64(r.GetOrdinal("created_at"))
+            ));
+        }
+        return list;
+    }
+
+    public bool RefreshSession(string sessionId, long now, long newExpiresAt, string ip)
+    {
+        using var conn = OpenConnection();
+        return Execute(conn,
+            "UPDATE auth_sessions SET expires_at = @exp, last_seen_at = @now, last_ip = @ip WHERE session_id = @sid AND revoked = 0",
+            ("@exp", newExpiresAt), ("@now", now), ("@ip", ip ?? ""), ("@sid", sessionId)) > 0;
+    }
+
+    public void RevokeSession(string sessionId)
+    {
+        if (string.IsNullOrWhiteSpace(sessionId)) return;
+        using var conn = OpenConnection();
+        Execute(conn, "UPDATE auth_sessions SET revoked = 1 WHERE session_id = @sid", ("@sid", sessionId.Trim()));
     }
 
     public void AddLog(string username, string action, bool success, string message, string ip, string hwid)
@@ -1039,6 +1329,8 @@ public sealed class AuthRepository
     {
         int expOrd = r.GetOrdinal("expires_at");
         int lastOrd = r.GetOrdinal("last_login_at");
+        int hpOrd = r.GetOrdinal("hw_proof");
+        int sbOrd = r.GetOrdinal("shadow_banned");
         return new HwidEntry(
             r.GetInt64(r.GetOrdinal("id")),
             r.GetString(r.GetOrdinal("hwid")),
@@ -1049,7 +1341,9 @@ public sealed class AuthRepository
             r.GetString(r.GetOrdinal("note")),
             r.IsDBNull(lastOrd) ? null : r.GetInt64(lastOrd),
             r.GetString(r.GetOrdinal("last_ip")),
-            r.GetInt64(r.GetOrdinal("created_at"))
+            r.GetInt64(r.GetOrdinal("created_at")),
+            r.IsDBNull(hpOrd) ? "" : r.GetString(hpOrd),
+            r.GetInt32(sbOrd) == 1
         );
     }
 
