@@ -63,6 +63,17 @@ public sealed record HwidEntry(
     long CreatedAt
 );
 
+public sealed record BlockedHwid(
+    long Id,
+    string Hwid,
+    string Reason,
+    string AttemptedUser,
+    string LastIp,
+    int AttemptCount,
+    long BlockedAt,
+    long LastAttemptAt
+);
+
 public sealed record AuthLog(
     long Id,
     string Username,
@@ -84,6 +95,7 @@ public sealed record DashboardStats(
     int UsedKeys,
     int TotalHwids,
     int ActiveHwids,
+    int BlockedHwids,
     int LoginsLast24h
 );
 

@@ -6,6 +6,7 @@ const state = {
   keyFilter: 'all',
   hwids: [],
   hwidFilter: 'all',
+  blockedHwids: [],
   logs: [],
   app: null,
   secretVisible: false,
@@ -96,6 +97,7 @@ function startPolling() {
     if (document.hidden || $('app-view').classList.contains('hidden')) return;
     try {
       if (state.tab === 'overview') await loadOverview();
+      else if (state.tab === 'blocked-hwids') await loadBlockedHwids();
       else if (state.tab === 'logs') await loadLogs();
     } catch { }
   }, 8000);
@@ -244,6 +246,7 @@ async function switchTab(tab) {
   if (tab === 'users') await loadUsers();
   if (tab === 'keys') await loadKeys();
   if (tab === 'hwids') await loadHwids();
+  if (tab === 'blocked-hwids') await loadBlockedHwids();
   if (tab === 'logs') await loadLogs();
   if (tab === 'settings') await loadOverview();
 }
@@ -354,6 +357,7 @@ async function loadOverview() {
   $('nav-users-count').textContent = s.totalUsers;
   $('nav-keys-count').textContent = s.unusedKeys;
   if ($('nav-hwids-count')) $('nav-hwids-count').textContent = s.activeHwids ?? 0;
+  if ($('nav-blocked-count')) $('nav-blocked-count').textContent = s.blockedHwids ?? 0;
   if ($('sidebar-active-num')) $('sidebar-active-num').textContent = s.activeUsers;
 
   $('stat-active-users').textContent = s.activeUsers;
@@ -1108,6 +1112,69 @@ $('hwids-filter').addEventListener('click', (e) => {
   document.querySelectorAll('#hwids-filter .seg').forEach(s => s.classList.toggle('active', s === seg));
   renderHwids();
 });
+
+// Blocked HWIDs
+async function loadBlockedHwids() {
+  const q = encodeURIComponent($('blocked-search').value.trim());
+  state.blockedHwids = await api(`/api/admin/blocked-hwids?search=${q}`);
+  if ($('nav-blocked-count')) $('nav-blocked-count').textContent = state.blockedHwids.length;
+  renderBlockedHwids();
+}
+
+function renderBlockedHwids() {
+  const tbody = $('blocked-tbody');
+  if (!state.blockedHwids.length) {
+    tbody.innerHTML = `<tr class="empty-row"><td colspan="7"><div class="empty-state"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="12" cy="12" r="9"/><line x1="5.6" y1="5.6" x2="18.4" y2="18.4"/></svg><div class="empty-title">No Blocked HWIDs</div><div class="empty-sub">Unauthorized HWIDs that attempt to log in or bypass checks will appear here automatically.</div></div></td></tr>`;
+    return;
+  }
+
+  tbody.innerHTML = state.blockedHwids.map(b => `
+    <tr>
+      <td data-label="HWID">
+        <div>
+          <code class="truncate" title="${escapeHtml(b.hwid)}">${escapeHtml(b.hwid)}</code>
+          <button class="mini-btn" onclick="copyText('${escapeHtml(b.hwid)}')">Copy</button>
+        </div>
+      </td>
+      <td data-label="Attempted User">${escapeHtml(b.attemptedUser || '-')}</td>
+      <td data-label="Block Reason"><span class="tag tag-red">${escapeHtml(b.reason || 'Unauthorized HWID')}</span></td>
+      <td data-label="Attempts"><span class="mono-tag">${b.attemptCount}x</span></td>
+      <td data-label="Last IP" class="muted text-xs">${escapeHtml(b.lastIp || '-')}</td>
+      <td data-label="Blocked At" class="muted text-xs">${fmtDate(b.lastAttemptAt || b.blockedAt)}</td>
+      <td data-label="Actions">
+        <div class="row-actions">
+          <button class="btn btn-secondary btn-xs" onclick="unblockHwid(${b.id}, false)">Unblock</button>
+          <button class="btn btn-primary btn-xs" onclick="unblockHwid(${b.id}, true)">Unblock &amp; Append</button>
+        </div>
+      </td>
+    </tr>
+  `).join('');
+}
+
+window.unblockHwid = async (id, append) => {
+  const b = state.blockedHwids.find(x => x.id === id);
+  const ok = await confirmDialog({
+    title: append ? 'Unblock & Append HWID' : 'Unblock HWID',
+    warning: append
+      ? 'This removes the server block and appends the HWID to the allowed list for 30 days.'
+      : 'This removes the server block. Note: if whitelist-only is on, the HWID must still be appended in HWID Access.',
+    message: `Proceed for HWID "${b ? b.hwid : id}"?`,
+    confirmText: append ? 'Unblock & Append' : 'Unblock HWID',
+    danger: false
+  });
+  if (!ok) return;
+  try {
+    await api(`/api/admin/blocked-hwids/${id}/unblock?append=${append}`, { method: 'POST' });
+    toast(append ? 'HWID unblocked and appended (30d)' : 'HWID unblocked');
+    await loadBlockedHwids();
+    await loadOverview();
+  } catch (err) {
+    toast(err.message, 'err');
+  }
+};
+
+$('blocked-search').addEventListener('input', loadBlockedHwids);
+$('refresh-blocked-btn').addEventListener('click', loadBlockedHwids);
 
 function openAddHwidModal() {
   openModal('Add Allowed HWID', `

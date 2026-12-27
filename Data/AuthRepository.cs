@@ -140,6 +140,17 @@ public sealed class AuthRepository
                 created_at BIGINT NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS blocked_hwids (
+                id {idCol},
+                hwid TEXT NOT NULL UNIQUE,
+                reason TEXT NOT NULL DEFAULT '',
+                attempted_user TEXT NOT NULL DEFAULT '',
+                last_ip TEXT NOT NULL DEFAULT '',
+                attempt_count INTEGER NOT NULL DEFAULT 1,
+                blocked_at BIGINT NOT NULL,
+                last_attempt_at BIGINT NOT NULL
+            );
+
             CREATE TABLE IF NOT EXISTS auth_logs (
                 id {idCol},
                 username TEXT NOT NULL DEFAULT '',
@@ -167,6 +178,7 @@ public sealed class AuthRepository
             CREATE INDEX IF NOT EXISTS idx_auth_users_lower_username ON auth_users (LOWER(username));
             CREATE INDEX IF NOT EXISTS idx_license_keys_lower_key ON license_keys (LOWER(license_key));
             CREATE INDEX IF NOT EXISTS idx_hwid_entries_lower_hwid ON hwid_entries (LOWER(hwid));
+            CREATE INDEX IF NOT EXISTS idx_blocked_hwids_lower_hwid ON blocked_hwids (LOWER(hwid));
             CREATE INDEX IF NOT EXISTS idx_auth_logs_created_at ON auth_logs (created_at);
         ");
 
@@ -455,9 +467,10 @@ public sealed class AuthRepository
             }
         }
 
+        int blockedHwids = (int)ScalarLong(conn, "SELECT COUNT(*) FROM blocked_hwids");
         int logins24h = (int)ScalarLong(conn, "SELECT COUNT(*) FROM auth_logs WHERE created_at >= @day", ("@day", dayAgo));
 
-        return new DashboardStats(totalUsers, activeUsers, bannedUsers, expiredUsers, totalKeys, unusedKeys, usedKeys, totalHwids, activeHwids, logins24h);
+        return new DashboardStats(totalUsers, activeUsers, bannedUsers, expiredUsers, totalKeys, unusedKeys, usedKeys, totalHwids, activeHwids, blockedHwids, logins24h);
     }
 
     public List<AuthUser> GetUsers(string? search = null)
@@ -820,6 +833,121 @@ public sealed class AuthRepository
             ("@now", now), ("@ip", ip), ("@id", id));
     }
 
+    public List<BlockedHwid> GetBlockedHwids(string? search = null)
+    {
+        using var conn = OpenConnection();
+        string sql = string.IsNullOrWhiteSpace(search)
+            ? "SELECT * FROM blocked_hwids ORDER BY last_attempt_at DESC, id DESC"
+            : "SELECT * FROM blocked_hwids WHERE LOWER(hwid) LIKE @q OR LOWER(reason) LIKE @q OR LOWER(attempted_user) LIKE @q OR LOWER(last_ip) LIKE @q ORDER BY last_attempt_at DESC, id DESC";
+
+        using var cmd = string.IsNullOrWhiteSpace(search)
+            ? CreateCommand(conn, sql)
+            : CreateCommand(conn, sql, ("@q", $"%{search.Trim().ToLowerInvariant()}%"));
+
+        var list = new List<BlockedHwid>();
+        using var r = cmd.ExecuteReader();
+        while (r.Read()) list.Add(ReadBlockedHwid(r));
+        return list;
+    }
+
+    public BlockedHwid? GetBlockedHwidByValue(string hwid)
+    {
+        if (string.IsNullOrWhiteSpace(hwid)) return null;
+        using var conn = OpenConnection();
+        using var cmd = CreateCommand(conn, "SELECT * FROM blocked_hwids WHERE LOWER(hwid) = LOWER(@h) LIMIT 1", ("@h", hwid.Trim()));
+        using var r = cmd.ExecuteReader();
+        return r.Read() ? ReadBlockedHwid(r) : null;
+    }
+
+    public BlockedHwid? GetBlockedHwidById(long id)
+    {
+        using var conn = OpenConnection();
+        using var cmd = CreateCommand(conn, "SELECT * FROM blocked_hwids WHERE id = @id LIMIT 1", ("@id", id));
+        using var r = cmd.ExecuteReader();
+        return r.Read() ? ReadBlockedHwid(r) : null;
+    }
+
+    public void BlockHwid(string hwid, string reason, string attemptedUser, string ip)
+    {
+        string cleanHwid = (hwid ?? "").Trim();
+        if (string.IsNullOrWhiteSpace(cleanHwid)) return;
+
+        long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        string cleanReason = string.IsNullOrWhiteSpace(reason) ? "Unauthorized HWID" : reason.Trim();
+        string cleanUser = (attemptedUser ?? "").Trim();
+        string cleanIp = (ip ?? "").Trim();
+
+        using var conn = OpenConnection();
+        int updated = Execute(conn, @"
+            UPDATE blocked_hwids SET
+                reason = @reason,
+                attempted_user = CASE WHEN @user <> '' THEN @user ELSE attempted_user END,
+                last_ip = CASE WHEN @ip <> '' THEN @ip ELSE last_ip END,
+                attempt_count = attempt_count + 1,
+                last_attempt_at = @now
+            WHERE LOWER(hwid) = LOWER(@h)",
+            ("@h", cleanHwid),
+            ("@reason", cleanReason),
+            ("@user", cleanUser),
+            ("@ip", cleanIp),
+            ("@now", now)
+        );
+        if (updated > 0) return;
+
+        try
+        {
+            Execute(conn, @"
+                INSERT INTO blocked_hwids (hwid, reason, attempted_user, last_ip, attempt_count, blocked_at, last_attempt_at)
+                VALUES (@h, @reason, @user, @ip, 1, @now, @now)",
+                ("@h", cleanHwid),
+                ("@reason", cleanReason),
+                ("@user", cleanUser),
+                ("@ip", cleanIp),
+                ("@now", now)
+            );
+        }
+        catch
+        {
+            Execute(conn, @"
+                UPDATE blocked_hwids SET
+                    reason = @reason,
+                    attempted_user = CASE WHEN @user <> '' THEN @user ELSE attempted_user END,
+                    last_ip = CASE WHEN @ip <> '' THEN @ip ELSE last_ip END,
+                    attempt_count = attempt_count + 1,
+                    last_attempt_at = @now
+                WHERE LOWER(hwid) = LOWER(@h)",
+                ("@h", cleanHwid),
+                ("@reason", cleanReason),
+                ("@user", cleanUser),
+                ("@ip", cleanIp),
+                ("@now", now)
+            );
+        }
+    }
+
+    public BlockedHwid? UnblockHwid(long id, bool appendToWhitelist = false)
+    {
+        var existing = GetBlockedHwidById(id);
+        if (existing is null) return null;
+
+        using var conn = OpenConnection();
+        Execute(conn, "DELETE FROM blocked_hwids WHERE id = @id", ("@id", id));
+
+        // Clear any banned flag if the HWID also had an entry in hwid_entries.
+        Execute(conn, "UPDATE hwid_entries SET banned = 0, ban_reason = '' WHERE LOWER(hwid) = LOWER(@h) AND banned = 1",
+            ("@h", existing.Hwid));
+
+        if (appendToWhitelist && GetHwidEntryByValue(existing.Hwid) is null)
+        {
+            string note = string.IsNullOrWhiteSpace(existing.AttemptedUser)
+                ? "Unblocked via Admin"
+                : $"Unblocked ({existing.AttemptedUser})";
+            CreateHwidEntry(existing.Hwid, "client", 30, note);
+        }
+
+        return existing;
+    }
+
     public void AddLog(string username, string action, bool success, string message, string ip, string hwid)
     {
         using var conn = OpenConnection();
@@ -922,6 +1050,20 @@ public sealed class AuthRepository
             r.IsDBNull(lastOrd) ? null : r.GetInt64(lastOrd),
             r.GetString(r.GetOrdinal("last_ip")),
             r.GetInt64(r.GetOrdinal("created_at"))
+        );
+    }
+
+    private static BlockedHwid ReadBlockedHwid(DbDataReader r)
+    {
+        return new BlockedHwid(
+            r.GetInt64(r.GetOrdinal("id")),
+            r.GetString(r.GetOrdinal("hwid")),
+            r.GetString(r.GetOrdinal("reason")),
+            r.GetString(r.GetOrdinal("attempted_user")),
+            r.GetString(r.GetOrdinal("last_ip")),
+            r.GetInt32(r.GetOrdinal("attempt_count")),
+            r.GetInt64(r.GetOrdinal("blocked_at")),
+            r.GetInt64(r.GetOrdinal("last_attempt_at"))
         );
     }
 

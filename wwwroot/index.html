@@ -67,6 +67,7 @@
         <button class="top-link" data-tab="users">Users</button>
         <button class="top-link" data-tab="keys">Licenses</button>
         <button class="top-link" data-tab="hwids">HWIDs</button>
+        <button class="top-link" data-tab="blocked-hwids">Blocked HWIDs</button>
         <button class="top-link" data-tab="logs">Logs</button>
         <button class="top-link" data-tab="settings">Settings</button>
       </div>
@@ -86,6 +87,7 @@
         <button class="top-link mobile-quick-link mobile-only" data-tab="users">Users</button>
         <button class="top-link mobile-quick-link mobile-only" data-tab="keys">Keys</button>
         <button class="top-link mobile-quick-link mobile-only" data-tab="hwids">HWIDs</button>
+        <button class="top-link mobile-quick-link mobile-only" data-tab="blocked-hwids">Blocked</button>
         <button id="open-drawer-btn" class="hamburger-btn mobile-only" aria-label="Open menu">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>
         </button>
@@ -123,6 +125,11 @@
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>
               <span>HWID Access</span>
               <span id="nav-hwids-count" class="nav-badge">0</span>
+            </button>
+            <button class="nav-item" data-tab="blocked-hwids">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><circle cx="12" cy="12" r="9"/><line x1="5.6" y1="5.6" x2="18.4" y2="18.4"/></svg>
+              <span>Blocked HWIDs</span>
+              <span id="nav-blocked-count" class="nav-badge">0</span>
             </button>
             <button class="nav-item" data-tab="logs">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>
@@ -456,6 +463,43 @@
             </div>
           </section>
 
+          <!-- BLOCKED HWIDS -->
+          <section id="tab-blocked-hwids" class="tab-panel">
+            <div class="section-header">
+              <div>
+                <h1 class="section-title">Blocked HWIDs</h1>
+                <p class="section-sub">PCs automatically blocked after unappended HWID login or mismatch attempts. Can only be unblocked from this tab.</p>
+              </div>
+              <div class="btn-group">
+                <button id="refresh-blocked-btn" class="btn btn-outline btn-sm">Refresh</button>
+              </div>
+            </div>
+
+            <div class="filter-toolbar">
+              <div class="muted text-xs">Unblocking removes the server block; use Unblock &amp; Append to also authorize the HWID for 30 days.</div>
+              <input id="blocked-search" class="search-input" type="search" placeholder="Search by HWID, user, reason, IP..." />
+            </div>
+
+            <div class="panel flush">
+              <div class="table-scroll">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>HWID</th>
+                      <th>Attempted User</th>
+                      <th>Block Reason</th>
+                      <th>Attempts</th>
+                      <th>Last IP</th>
+                      <th>Blocked At</th>
+                      <th class="text-right">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody id="blocked-tbody"></tbody>
+                </table>
+              </div>
+            </div>
+          </section>
+
           <!-- LOGS -->
           <section id="tab-logs" class="tab-panel">
             <div class="section-header">
@@ -596,6 +640,6 @@
     </div>
   </div>
 
-  <script src="/app.js?v=4"></script>
+  <script src="/app.js?v=5"></script>
 </body>
 </html>
